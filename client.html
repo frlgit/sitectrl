@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Remote Tab Viewer</title>
+  <style>
+    body { margin: 0; background: #111; color: #fff; font-family: system-ui, sans-serif; display: flex; flex-direction: column; height: 100vh; }
+    #bar { padding: 10px; background: #222; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    #screen { flex: 1; width: 100%; min-height: 0; object-fit: contain; outline: none; cursor: crosshair; user-select: none; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <div id="bar">
+    <input id="host-id" placeholder="Paste Host ID" size="34" />
+    <input id="pin" placeholder="6-digit PIN" size="10" maxlength="6" inputmode="numeric" />
+    <button id="connect-btn" disabled>Connect &amp; Start Voice</button>
+    <button id="disconnect-btn" disabled>Disconnect</button>
+    <span id="status">Initializing...</span>
+  </div>
+
+  <video id="screen" autoplay playsinline tabindex="0"></video>
+
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script>
+    const video = document.getElementById("screen");
+    const statusEl = document.getElementById("status");
+    const connectBtn = document.getElementById("connect-btn");
+    const disconnectBtn = document.getElementById("disconnect-btn");
+    const hostIdInput = document.getElementById("host-id");
+    const pinInput = document.getElementById("pin");
+
+    let peer = null;
+    let dataConn = null;
+    let currentCall = null;
+    let micStream = null;
+    let isConnecting = false;
+
+    let pendingMove = null;
+    let moveRafId = null;
+    const pressedButtons = new Set();
+
+    function setStatus(msg) {
+      statusEl.textContent = msg;
+    }
+
+    function send(payload) {
+      if (dataConn && dataConn.open) {
+        try { dataConn.send(payload); } catch {}
+      }
+    }
+
+    function cleanupSession(statusMsg) {
+      isConnecting = false;
+      if (moveRafId !== null) {
+        cancelAnimationFrame(moveRafId);
+        moveRafId = null;
+      }
+      pendingMove = null;
+      pressedButtons.clear();
+
+      const oldCall = currentCall;
+      const oldConn = dataConn;
+      const oldMic = micStream;
+      currentCall = null;
+      dataConn = null;
+      micStream = null;
+
+      try { oldCall?.close(); } catch {}
+      try { oldConn?.close(); } catch {}
+      if (oldMic) {
+        for (const track of oldMic.getTracks()) {
+          try { track.stop(); } catch {}
+        }
+      }
+
+      video.srcObject = null;
+      connectBtn.disabled = !peer || peer.disconnected || peer.destroyed;
+      disconnectBtn.disabled = true;
+      if (statusMsg) setStatus(statusMsg);
+    }
+
+    function startMediaCall(hostId) {
+      if (!peer || !micStream || currentCall) return;
+      const call = peer.call(hostId, micStream);
+      currentCall = call;
+
+      call.on("stream", (hostStream) => {
+        if (call !== currentCall) return;
+        video.srcObject = hostStream;
+        video.focus();
+        setStatus("Live! Click video to control tab.");
+      });
+
+      call.on("close", () => {
+        if (call !== currentCall) return;
+        cleanupSession("Call ended.");
+      });
+
+      call.on("error", (err) => {
+        if (call !== currentCall) return;
+        cleanupSession("Call error: " + (err?.message || "media failed"));
+      });
+    }
+
+    if (typeof Peer === "undefined") {
+      setStatus("Failed to load PeerJS library.");
+    } else {
+      peer = new Peer();
+
+      peer.on("open", () => {
+        if (!dataConn && !isConnecting) connectBtn.disabled = false;
+        setStatus("Disconnected");
+      });
+
+      peer.on("error", (err) => {
+        cleanupSession("Peer error: " + (err?.message || err?.type || "unknown"));
+      });
+
+      peer.on("disconnected", () => {
+        cleanupSession("Signaling server disconnected.");
+      });
+    }
+
+    connectBtn.addEventListener("click", async () => {
+      if (!peer || isConnecting || dataConn) return;
+
+      const hostId = hostIdInput.value.trim();
+      const pin = pinInput.value.trim();
+      if (!hostId || !/^\d{6}$/.test(pin)) {
+        setStatus("Enter a valid Host ID and 6-digit PIN.");
+        return;
+      }
+
+      isConnecting = true;
+      connectBtn.disabled = true;
+      disconnectBtn.disabled = false;
+      setStatus("Requesting microphone access...");
+
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      } catch (err) {
+        cleanupSession("Microphone error: " + (err?.message || "permission denied"));
+        return;
+      }
+
+      setStatus("Connecting to host...");
+      const conn = peer.connect(hostId);
+      dataConn = conn;
+
+      conn.on("open", () => {
+        if (conn !== dataConn) return;
+        isConnecting = false;
+        setStatus("Authenticating & waiting for host approval...");
+        conn.send({ type: "AUTH", pin });
+      });
+
+      conn.on("data", (msg) => {
+        if (conn !== dataConn) return;
+        if (msg?.type === "APPROVED") {
+          setStatus("Approved! Starting voice & video...");
+          startMediaCall(hostId);
+        } else if (msg?.type === "REJECTED") {
+          cleanupSession("Rejected: " + (msg.reason || "denied"));
+        }
+      });
+
+      conn.on("close", () => {
+        if (conn !== dataConn) return;
+        cleanupSession("Disconnected from host.");
+      });
+
+      conn.on("error", (err) => {
+        if (conn !== dataConn) return;
+        cleanupSession("Connection error: " + (err?.message || "failed"));
+      });
+    });
+
+    disconnectBtn.addEventListener("click", () => {
+      cleanupSession("Disconnected.");
+    });
+
+    function getNormalizedCoords(e, clampToBounds = false) {
+      if (!video.videoWidth || !video.videoHeight) return null;
+      const rect = video.getBoundingClientRect();
+      if (!rect.width || !rect.height) return null;
+
+      const videoRatio = video.videoWidth / video.videoHeight;
+      const rectRatio = rect.width / rect.height;
+
+      let renderW = rect.width;
+      let renderH = rect.height;
+      let offsetX = 0;
+      let offsetY = 0;
+      if (rectRatio > videoRatio) {
+        renderW = rect.height * videoRatio;
+        offsetX = (rect.width - renderW) / 2;
+      } else {
+        renderH = rect.width / videoRatio;
+        offsetY = (rect.height - renderH) / 2;
+      }
+
+      let nx = (e.clientX - rect.left - offsetX) / renderW;
+      let ny = (e.clientY - rect.top - offsetY) / renderH;
+
+      if (!clampToBounds) {
+        if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return null;
+      } else {
+        nx = Math.min(1, Math.max(0, nx));
+        ny = Math.min(1, Math.max(0, ny));
+      }
+
+      return { nx, ny };
+    }
+
+    const btnMap = ["left", "middle", "right"];
+
+    video.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+    });
+
+    video.addEventListener("mousedown", (e) => {
+      video.focus();
+      const button = btnMap[e.button];
+      if (!button) return;
+      const coords = getNormalizedCoords(e, false);
+      if (!coords) return;
+      pressedButtons.add(button);
+      send({ kind: "mouse", eventType: "mousePressed", nx: coords.nx, ny: coords.ny, button });
+    });
+
+    window.addEventListener("mouseup", (e) => {
+      const button = btnMap[e.button];
+      if (!button || !pressedButtons.has(button)) return;
+      pressedButtons.delete(button);
+      const coords = getNormalizedCoords(e, true);
+      if (!coords) return;
+      send({ kind: "mouse", eventType: "mouseReleased", nx: coords.nx, ny: coords.ny, button });
+    });
+
+    video.addEventListener("mousemove", (e) => {
+      const coords = getNormalizedCoords(e, pressedButtons.size > 0);
+      if (!coords) return;
+      pendingMove = coords;
+      if (moveRafId === null) {
+        moveRafId = requestAnimationFrame(() => {
+          moveRafId = null;
+          if (!pendingMove) return;
+          send({ kind: "mouse", eventType: "mouseMoved", nx: pendingMove.nx, ny: pendingMove.ny });
+          pendingMove = null;
+        });
+      }
+    });
+
+    video.addEventListener("wheel", (e) => {
+      const coords = getNormalizedCoords(e, false);
+      if (!coords) return;
+      e.preventDefault();
+      const scale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 800 : 1;
+      send({
+        kind: "mouse",
+        eventType: "mouseWheel",
+        nx: coords.nx,
+        ny: coords.ny,
+        deltaX: e.deltaX * scale,
+        deltaY: e.deltaY * scale
+      });
+    }, { passive: false });
+
+    function getModifiers(e) {
+      return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+    }
+
+    video.addEventListener("keydown", (e) => {
+      if (e.isComposing) return;
+      e.preventDefault();
+      const modifiers = getModifiers(e);
+      send({
+        kind: "key",
+        eventType: "keyDown",
+        key: e.key,
+        code: e.code,
+        keyCode: e.keyCode,
+        modifiers
+      });
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === "Enter") {
+          send({ kind: "key", eventType: "char", text: "\r", modifiers });
+        } else if (e.key.length === 1) {
+          send({ kind: "key", eventType: "char", text: e.key, modifiers });
+        }
+      }
+    });
+
+    video.addEventListener("keyup", (e) => {
+      if (e.isComposing) return;
+      e.preventDefault();
+      send({
+        kind: "key",
+        eventType: "keyUp",
+        key: e.key,
+        code: e.code,
+        keyCode: e.keyCode,
+        modifiers: getModifiers(e)
+      });
+    });
+
+    window.addEventListener("beforeunload", () => {
+      cleanupSession();
+    });
+  </script>
+</body>
+</html>

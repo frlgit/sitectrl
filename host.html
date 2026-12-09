@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Remote Tab Host</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; line-height: 1.5; }
+    .box { padding: 16px; border: 1px solid #ccc; border-radius: 8px; margin-bottom: 16px; }
+    .approval { border-color: #d97706; background: #fffbeb; display: none; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    select { flex: 1; min-width: 220px; padding: 8px; font-size: 14px; }
+    button { padding: 10px 16px; font-size: 15px; cursor: pointer; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    code { background: #f4f4f4; padding: 4px 8px; font-size: 16px; font-weight: bold; }
+    .error { color: #b91c1c; }
+  </style>
+</head>
+<body>
+  <h2>Browser Tab Host (Secured)</h2>
+
+  <div class="box">
+    <div><strong>Host ID:</strong> <code id="peer-id">Connecting...</code></div>
+    <div style="margin-top:8px;"><strong>Session PIN:</strong> <code id="session-pin">------</code></div>
+    <p id="status">Initializing peer connection...</p>
+  </div>
+
+  <div class="box approval" id="approval-box">
+    <p id="approval-text"></p>
+    <div class="row">
+      <button id="approve-btn">Approve Viewer</button>
+      <button id="decline-btn">Decline</button>
+    </div>
+  </div>
+
+  <div class="box">
+    <label for="target-tab"><strong>Controlled Tab:</strong></label>
+    <div class="row" style="margin: 8px 0 12px;">
+      <select id="target-tab"></select>
+      <button id="refresh-tabs-btn" type="button">Refresh</button>
+    </div>
+    <label><input type="checkbox" id="allow-control" checked /> Allow Remote Mouse &amp; Keyboard Control</label><br><br>
+    <div class="row">
+      <button id="share-btn" disabled>1. Start Sharing Tab + Mic</button>
+      <button id="stop-btn" disabled>Stop Session</button>
+    </div>
+  </div>
+
+  <audio id="remote-audio" autoplay></audio>
+
+  <script src="peerjs.min.js"></script>
+  <script src="host.js"></script>
+</body>
+</html>

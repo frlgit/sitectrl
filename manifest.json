@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Remote Tab Host",
+  "version": "1.0.0",
+  "description": "Share a browser tab with 2-way voice and gated remote mouse/keyboard control.",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "tabCapture"
+  ],
+  "action": {
+    "default_title": "Share Current Tab"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}
