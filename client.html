@@ -10,7 +10,10 @@
     #stage { position: relative; flex: 1; min-height: 0; display: flex; }
     #screen { flex: 1; width: 100%; height: 100%; object-fit: contain; outline: none; cursor: crosshair; user-select: none; background: #000; }
     #overlay { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; pointer-events: none; color: #ccc; font-size: 18px; background: rgba(0, 0, 0, 0.55); }
+    button { padding: 6px 12px; cursor: pointer; border-radius: 4px; border: 1px solid #555; background: #333; color: #fff; }
     button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.mic-on { background: #15803d; border-color: #22c55e; }
+    button.mic-off { background: #4b5563; border-color: #6b7280; }
     #unmute-btn { display: none; }
   </style>
 </head>
@@ -20,7 +23,8 @@
     <input id="pin" placeholder="6-digit PIN" size="10" maxlength="6" inputmode="numeric" />
     <button id="connect-btn" disabled>Connect</button>
     <button id="disconnect-btn" disabled>Disconnect</button>
-    <button id="unmute-btn" type="button">Unmute Audio</button>
+    <button id="mic-btn" type="button" class="mic-on">My Mic: On</button>
+    <button id="unmute-btn" type="button">Unmute Host Audio</button>
     <span id="status">Initializing...</span>
   </div>
 
@@ -36,19 +40,25 @@
     const statusEl = document.getElementById("status");
     const connectBtn = document.getElementById("connect-btn");
     const disconnectBtn = document.getElementById("disconnect-btn");
+    const micBtn = document.getElementById("mic-btn");
     const unmuteBtn = document.getElementById("unmute-btn");
     const hostIdInput = document.getElementById("host-id");
     const pinInput = document.getElementById("pin");
 
     let peer = null;
     let dataConn = null;
+    let fastConn = null;
     let currentCall = null;
+    let pendingIncomingCall = null;
     let micStream = null;
+    let silentAudioCtx = null;
+    let silentStream = null;
+
     let targetHostId = null;
     let hostApproved = false;
-    let pendingIncomingCall = null;
     let isConnecting = false;
-    let hostState = { audio: true, screen: true, control: true };
+    let clientMicEnabled = true;
+    let hostState = { mic: true, screen: true, control: true };
 
     let pendingMove = null;
     let moveRafId = null;
@@ -58,9 +68,15 @@
       statusEl.textContent = msg;
     }
 
+    function updateMicButton() {
+      micBtn.textContent = `My Mic: ${clientMicEnabled ? "On" : "Off"}`;
+      micBtn.classList.toggle("mic-on", clientMicEnabled);
+      micBtn.classList.toggle("mic-off", !clientMicEnabled);
+    }
+
     function applyHostState(state) {
       hostState = {
-        audio: state.audio !== false,
+        mic: state.mic !== false,
         screen: state.screen !== false,
         control: state.control !== false
       };
@@ -68,17 +84,50 @@
       video.style.cursor = hostState.control ? "crosshair" : "default";
       if (!hostApproved) return;
 
-      const parts = [];
-      parts.push(hostState.screen ? "Screen on" : "Screen off");
-      parts.push(hostState.audio ? "Audio on" : "Audio off");
-      parts.push(hostState.control ? "Control on" : "View-only");
+      const parts = [
+        hostState.screen ? "Screen on" : "Screen off",
+        hostState.mic ? "Host mic on" : "Host mic off",
+        hostState.control ? "Control on" : "View-only"
+      ];
       setStatus("Live (" + parts.join(", ") + ")");
     }
 
-    function send(payload) {
-      if (dataConn && dataConn.open && hostApproved && hostState.control) {
-        try { dataConn.send(payload); } catch {}
+    function send(payload, useFast = false) {
+      if (!hostApproved || !hostState.control) return;
+      const target = (useFast && fastConn && fastConn.open) ? fastConn : dataConn;
+      if (target && target.open) {
+        try { target.send(payload); } catch {}
       }
+    }
+
+    function stopTracks(stream) {
+      if (!stream) return;
+      for (const track of stream.getTracks()) {
+        try { track.stop(); } catch {}
+      }
+    }
+
+    function getOrCreateAnswerStream() {
+      if (micStream) {
+        for (const t of micStream.getAudioTracks()) {
+          t.enabled = clientMicEnabled;
+        }
+        return micStream;
+      }
+
+      if (!silentStream) {
+        silentAudioCtx = new AudioContext();
+        silentAudioCtx.resume().catch(() => {});
+        const dest = silentAudioCtx.createMediaStreamDestination();
+        const osc = silentAudioCtx.createOscillator();
+        const gain = silentAudioCtx.createGain();
+        gain.gain.value = 0;
+        osc.connect(gain);
+        gain.connect(dest);
+        osc.start();
+        silentStream = dest.stream;
+      }
+      return silentStream;
     }
 
     function cleanupSession(statusMsg) {
@@ -93,22 +142,30 @@
       pendingMove = null;
       pressedButtons.clear();
 
-      const oldCall = currentCall;
       const oldPending = pendingIncomingCall;
+      const oldCall = currentCall;
       const oldConn = dataConn;
+      const oldFast = fastConn;
       const oldMic = micStream;
-      currentCall = null;
+      const oldSilent = silentStream;
+      const oldSilentCtx = silentAudioCtx;
+
       pendingIncomingCall = null;
+      currentCall = null;
       dataConn = null;
+      fastConn = null;
       micStream = null;
+      silentStream = null;
+      silentAudioCtx = null;
 
       try { oldPending?.close(); } catch {}
       try { oldCall?.close(); } catch {}
+      try { oldFast?.close(); } catch {}
       try { oldConn?.close(); } catch {}
-      if (oldMic) {
-        for (const track of oldMic.getTracks()) {
-          try { track.stop(); } catch {}
-        }
+      stopTracks(oldMic);
+      stopTracks(oldSilent);
+      if (oldSilentCtx) {
+        try { oldSilentCtx.close(); } catch {}
       }
 
       video.srcObject = null;
@@ -130,7 +187,6 @@
         unmuteBtn.style.display = "none";
         await video.play();
       } catch {
-        // Autoplay with sound may be blocked; fall back to muted playback so video is always visible
         video.muted = true;
         unmuteBtn.style.display = "inline-block";
         try { await video.play(); } catch {}
@@ -138,6 +194,47 @@
 
       video.focus();
       applyHostState(hostState);
+    }
+
+    function minimizePlayoutDelay(pc) {
+      if (!pc) return;
+      for (const receiver of pc.getReceivers()) {
+        try {
+          if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = 0;
+          if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 0;
+        } catch {}
+      }
+    }
+
+    function acceptIncomingCall(call) {
+      const prevCall = currentCall;
+      currentCall = call;
+      if (prevCall) {
+        try { prevCall.close(); } catch {}
+      }
+
+      call.answer(getOrCreateAnswerStream());
+      minimizePlayoutDelay(call.peerConnection);
+      call.peerConnection?.addEventListener("track", () => minimizePlayoutDelay(call.peerConnection));
+
+      call.on("stream", (hostStream) => {
+        if (call !== currentCall) return;
+        minimizePlayoutDelay(call.peerConnection);
+        playIncomingStream(hostStream);
+      });
+
+      call.on("close", () => {
+        if (call !== currentCall) return;
+        currentCall = null;
+        video.srcObject = null;
+        if (hostApproved) setStatus("Media stream closed by host.");
+      });
+
+      call.on("error", (err) => {
+        if (call !== currentCall) return;
+        currentCall = null;
+        setStatus("Call error: " + (err?.message || "media failed"));
+      });
     }
 
     if (typeof Peer === "undefined") {
@@ -149,35 +246,6 @@
         if (!dataConn && !isConnecting) connectBtn.disabled = false;
         setStatus("Disconnected");
       });
-
-      function acceptIncomingCall(call) {
-        const prevCall = currentCall;
-        currentCall = call;
-        if (prevCall) {
-          try { prevCall.close(); } catch {}
-        }
-
-        const answerStream = micStream || new MediaStream();
-        call.answer(answerStream);
-
-        call.on("stream", (hostStream) => {
-          if (call !== currentCall) return;
-          playIncomingStream(hostStream);
-        });
-
-        call.on("close", () => {
-          if (call !== currentCall) return;
-          currentCall = null;
-          video.srcObject = null;
-          if (hostApproved) setStatus("Media stream closed by host.");
-        });
-
-        call.on("error", (err) => {
-          if (call !== currentCall) return;
-          currentCall = null;
-          setStatus("Call error: " + (err?.message || "media failed"));
-        });
-      }
 
       peer.on("call", (call) => {
         if (!dataConn || call.peer !== targetHostId) {
@@ -203,6 +271,37 @@
       });
     }
 
+    micBtn.addEventListener("click", async () => {
+      const next = !clientMicEnabled;
+      clientMicEnabled = next;
+      updateMicButton();
+
+      if (micStream) {
+        for (const t of micStream.getAudioTracks()) {
+          t.enabled = clientMicEnabled;
+        }
+        return;
+      }
+
+      // If turning mic ON mid-session and no mic was captured yet, capture & swap into active call
+      if (clientMicEnabled && currentCall?.peerConnection) {
+        try {
+          micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          const [micTrack] = micStream.getAudioTracks();
+          if (micTrack) {
+            const sender = currentCall.peerConnection.getSenders().find((s) => s.track?.kind === "audio");
+            if (sender) {
+              await sender.replaceTrack(micTrack);
+            }
+          }
+        } catch {
+          clientMicEnabled = false;
+          updateMicButton();
+          setStatus("Microphone unavailable or permission denied.");
+        }
+      }
+    });
+
     unmuteBtn.addEventListener("click", async () => {
       video.muted = false;
       try {
@@ -225,17 +324,20 @@
       targetHostId = hostId;
       connectBtn.disabled = true;
       disconnectBtn.disabled = false;
-      setStatus("Requesting microphone access...");
 
-      try {
-        micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      } catch {
-        // Allow view/control even if user has no mic or denied mic permission
-        micStream = null;
+      if (clientMicEnabled) {
+        setStatus("Requesting microphone access...");
+        try {
+          micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        } catch {
+          micStream = null;
+          clientMicEnabled = false;
+          updateMicButton();
+        }
       }
 
       setStatus("Connecting to host...");
-      const conn = peer.connect(hostId);
+      const conn = peer.connect(hostId, { reliable: true });
       dataConn = conn;
 
       conn.on("open", () => {
@@ -250,11 +352,17 @@
         if (msg?.type === "APPROVED") {
           hostApproved = true;
           applyHostState(msg);
+          if (!fastConn) {
+            const fc = peer.connect(hostId, { reliable: false, label: "fast-input" });
+            fastConn = fc;
+            fc.on("close", () => { if (fastConn === fc) fastConn = null; });
+            fc.on("error", () => { if (fastConn === fc) fastConn = null; });
+          }
           if (pendingIncomingCall) {
             const queued = pendingIncomingCall;
             pendingIncomingCall = null;
             acceptIncomingCall(queued);
-          } else if (hostState.screen || hostState.audio) {
+          } else if (hostState.screen || hostState.mic) {
             setStatus("Approved! Waiting for host stream...");
           }
         } else if (msg?.type === "MEDIA_STATE") {
@@ -345,7 +453,7 @@
         moveRafId = requestAnimationFrame(() => {
           moveRafId = null;
           if (!pendingMove) return;
-          send({ kind: "mouse", eventType: "mouseMoved", nx: pendingMove.nx, ny: pendingMove.ny });
+          send({ kind: "mouse", eventType: "mouseMoved", nx: pendingMove.nx, ny: pendingMove.ny }, true);
           pendingMove = null;
         });
       }
@@ -403,6 +511,8 @@
         modifiers: getModifiers(e)
       });
     });
+
+    updateMicButton();
 
     window.addEventListener("beforeunload", () => {
       cleanupSession();

@@ -6,10 +6,16 @@
   "permissions": [
     "debugger",
     "tabs",
-    "tabCapture"
+    "tabCapture",
+    "scripting",
+    "offscreen"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
   ],
   "action": {
-    "default_title": "Share Current Tab"
+    "default_title": "Toggle Remote Tab Host"
   },
   "background": {
     "service_worker": "background.js"
