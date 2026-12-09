@@ -9,11 +9,13 @@
     .box { padding: 16px; border: 1px solid #ccc; border-radius: 8px; margin-bottom: 16px; }
     .approval { border-color: #d97706; background: #fffbeb; display: none; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .checks { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
     select { flex: 1; min-width: 220px; padding: 8px; font-size: 14px; }
     button { padding: 10px 16px; font-size: 15px; cursor: pointer; }
     button:disabled { opacity: 0.55; cursor: not-allowed; }
     code { background: #f4f4f4; padding: 4px 8px; font-size: 16px; font-weight: bold; }
     .error { color: #b91c1c; }
+    #local-preview { width: 100%; max-height: 220px; background: #111; border-radius: 6px; margin-top: 12px; display: none; object-fit: contain; }
   </style>
 </head>
 <body>
@@ -39,11 +41,19 @@
       <select id="target-tab"></select>
       <button id="refresh-tabs-btn" type="button">Refresh</button>
     </div>
-    <label><input type="checkbox" id="allow-control" checked /> Allow Remote Mouse &amp; Keyboard Control</label><br><br>
+
+    <div class="checks">
+      <label><input type="checkbox" id="allow-audio" checked /> Audio (2-way voice &amp; tab audio)</label>
+      <label><input type="checkbox" id="allow-screen" checked /> Screen Share</label>
+      <label><input type="checkbox" id="allow-control" checked /> Screen Control (Mouse &amp; Keyboard)</label>
+    </div>
+
     <div class="row">
-      <button id="share-btn" disabled>1. Start Sharing Tab + Mic</button>
+      <button id="share-btn" disabled>Start Session</button>
       <button id="stop-btn" disabled>Stop Session</button>
     </div>
+
+    <video id="local-preview" autoplay muted playsinline></video>
   </div>
 
   <audio id="remote-audio" autoplay></audio>

@@ -7,27 +7,36 @@
   <style>
     body { margin: 0; background: #111; color: #fff; font-family: system-ui, sans-serif; display: flex; flex-direction: column; height: 100vh; }
     #bar { padding: 10px; background: #222; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-    #screen { flex: 1; width: 100%; min-height: 0; object-fit: contain; outline: none; cursor: crosshair; user-select: none; }
+    #stage { position: relative; flex: 1; min-height: 0; display: flex; }
+    #screen { flex: 1; width: 100%; height: 100%; object-fit: contain; outline: none; cursor: crosshair; user-select: none; background: #000; }
+    #overlay { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; pointer-events: none; color: #ccc; font-size: 18px; background: rgba(0, 0, 0, 0.55); }
     button:disabled { opacity: 0.55; cursor: not-allowed; }
+    #unmute-btn { display: none; }
   </style>
 </head>
 <body>
   <div id="bar">
     <input id="host-id" placeholder="Paste Host ID" size="34" />
     <input id="pin" placeholder="6-digit PIN" size="10" maxlength="6" inputmode="numeric" />
-    <button id="connect-btn" disabled>Connect &amp; Start Voice</button>
+    <button id="connect-btn" disabled>Connect</button>
     <button id="disconnect-btn" disabled>Disconnect</button>
+    <button id="unmute-btn" type="button">Unmute Audio</button>
     <span id="status">Initializing...</span>
   </div>
 
-  <video id="screen" autoplay playsinline tabindex="0"></video>
+  <div id="stage">
+    <video id="screen" autoplay playsinline tabindex="0"></video>
+    <div id="overlay">Screen sharing is paused by host</div>
+  </div>
 
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <script>
     const video = document.getElementById("screen");
+    const overlayEl = document.getElementById("overlay");
     const statusEl = document.getElementById("status");
     const connectBtn = document.getElementById("connect-btn");
     const disconnectBtn = document.getElementById("disconnect-btn");
+    const unmuteBtn = document.getElementById("unmute-btn");
     const hostIdInput = document.getElementById("host-id");
     const pinInput = document.getElementById("pin");
 
@@ -35,7 +44,11 @@
     let dataConn = null;
     let currentCall = null;
     let micStream = null;
+    let targetHostId = null;
+    let hostApproved = false;
+    let pendingIncomingCall = null;
     let isConnecting = false;
+    let hostState = { audio: true, screen: true, control: true };
 
     let pendingMove = null;
     let moveRafId = null;
@@ -45,14 +58,34 @@
       statusEl.textContent = msg;
     }
 
+    function applyHostState(state) {
+      hostState = {
+        audio: state.audio !== false,
+        screen: state.screen !== false,
+        control: state.control !== false
+      };
+      overlayEl.style.display = hostState.screen ? "none" : "flex";
+      video.style.cursor = hostState.control ? "crosshair" : "default";
+      if (!hostApproved) return;
+
+      const parts = [];
+      parts.push(hostState.screen ? "Screen on" : "Screen off");
+      parts.push(hostState.audio ? "Audio on" : "Audio off");
+      parts.push(hostState.control ? "Control on" : "View-only");
+      setStatus("Live (" + parts.join(", ") + ")");
+    }
+
     function send(payload) {
-      if (dataConn && dataConn.open) {
+      if (dataConn && dataConn.open && hostApproved && hostState.control) {
         try { dataConn.send(payload); } catch {}
       }
     }
 
     function cleanupSession(statusMsg) {
       isConnecting = false;
+      hostApproved = false;
+      targetHostId = null;
+
       if (moveRafId !== null) {
         cancelAnimationFrame(moveRafId);
         moveRafId = null;
@@ -61,12 +94,15 @@
       pressedButtons.clear();
 
       const oldCall = currentCall;
+      const oldPending = pendingIncomingCall;
       const oldConn = dataConn;
       const oldMic = micStream;
       currentCall = null;
+      pendingIncomingCall = null;
       dataConn = null;
       micStream = null;
 
+      try { oldPending?.close(); } catch {}
       try { oldCall?.close(); } catch {}
       try { oldConn?.close(); } catch {}
       if (oldMic) {
@@ -76,32 +112,32 @@
       }
 
       video.srcObject = null;
+      video.muted = false;
+      unmuteBtn.style.display = "none";
+      overlayEl.style.display = "none";
       connectBtn.disabled = !peer || peer.disconnected || peer.destroyed;
       disconnectBtn.disabled = true;
       if (statusMsg) setStatus(statusMsg);
     }
 
-    function startMediaCall(hostId) {
-      if (!peer || !micStream || currentCall) return;
-      const call = peer.call(hostId, micStream);
-      currentCall = call;
-
-      call.on("stream", (hostStream) => {
-        if (call !== currentCall) return;
+    async function playIncomingStream(hostStream) {
+      if (video.srcObject !== hostStream) {
         video.srcObject = hostStream;
-        video.focus();
-        setStatus("Live! Click video to control tab.");
-      });
+      }
 
-      call.on("close", () => {
-        if (call !== currentCall) return;
-        cleanupSession("Call ended.");
-      });
+      try {
+        video.muted = false;
+        unmuteBtn.style.display = "none";
+        await video.play();
+      } catch {
+        // Autoplay with sound may be blocked; fall back to muted playback so video is always visible
+        video.muted = true;
+        unmuteBtn.style.display = "inline-block";
+        try { await video.play(); } catch {}
+      }
 
-      call.on("error", (err) => {
-        if (call !== currentCall) return;
-        cleanupSession("Call error: " + (err?.message || "media failed"));
-      });
+      video.focus();
+      applyHostState(hostState);
     }
 
     if (typeof Peer === "undefined") {
@@ -114,6 +150,50 @@
         setStatus("Disconnected");
       });
 
+      function acceptIncomingCall(call) {
+        const prevCall = currentCall;
+        currentCall = call;
+        if (prevCall) {
+          try { prevCall.close(); } catch {}
+        }
+
+        const answerStream = micStream || new MediaStream();
+        call.answer(answerStream);
+
+        call.on("stream", (hostStream) => {
+          if (call !== currentCall) return;
+          playIncomingStream(hostStream);
+        });
+
+        call.on("close", () => {
+          if (call !== currentCall) return;
+          currentCall = null;
+          video.srcObject = null;
+          if (hostApproved) setStatus("Media stream closed by host.");
+        });
+
+        call.on("error", (err) => {
+          if (call !== currentCall) return;
+          currentCall = null;
+          setStatus("Call error: " + (err?.message || "media failed"));
+        });
+      }
+
+      peer.on("call", (call) => {
+        if (!dataConn || call.peer !== targetHostId) {
+          try { call.close(); } catch {}
+          return;
+        }
+        if (!hostApproved) {
+          if (pendingIncomingCall) {
+            try { pendingIncomingCall.close(); } catch {}
+          }
+          pendingIncomingCall = call;
+          return;
+        }
+        acceptIncomingCall(call);
+      });
+
       peer.on("error", (err) => {
         cleanupSession("Peer error: " + (err?.message || err?.type || "unknown"));
       });
@@ -122,6 +202,14 @@
         cleanupSession("Signaling server disconnected.");
       });
     }
+
+    unmuteBtn.addEventListener("click", async () => {
+      video.muted = false;
+      try {
+        await video.play();
+        unmuteBtn.style.display = "none";
+      } catch {}
+    });
 
     connectBtn.addEventListener("click", async () => {
       if (!peer || isConnecting || dataConn) return;
@@ -134,15 +222,16 @@
       }
 
       isConnecting = true;
+      targetHostId = hostId;
       connectBtn.disabled = true;
       disconnectBtn.disabled = false;
       setStatus("Requesting microphone access...");
 
       try {
         micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      } catch (err) {
-        cleanupSession("Microphone error: " + (err?.message || "permission denied"));
-        return;
+      } catch {
+        // Allow view/control even if user has no mic or denied mic permission
+        micStream = null;
       }
 
       setStatus("Connecting to host...");
@@ -159,8 +248,17 @@
       conn.on("data", (msg) => {
         if (conn !== dataConn) return;
         if (msg?.type === "APPROVED") {
-          setStatus("Approved! Starting voice & video...");
-          startMediaCall(hostId);
+          hostApproved = true;
+          applyHostState(msg);
+          if (pendingIncomingCall) {
+            const queued = pendingIncomingCall;
+            pendingIncomingCall = null;
+            acceptIncomingCall(queued);
+          } else if (hostState.screen || hostState.audio) {
+            setStatus("Approved! Waiting for host stream...");
+          }
+        } else if (msg?.type === "MEDIA_STATE") {
+          applyHostState(msg);
         } else if (msg?.type === "REJECTED") {
           cleanupSession("Rejected: " + (msg.reason || "denied"));
         }
@@ -273,7 +371,7 @@
     }
 
     video.addEventListener("keydown", (e) => {
-      if (e.isComposing) return;
+      if (e.isComposing || !hostApproved || !hostState.control) return;
       e.preventDefault();
       const modifiers = getModifiers(e);
       send({
@@ -294,7 +392,7 @@
     });
 
     video.addEventListener("keyup", (e) => {
-      if (e.isComposing) return;
+      if (e.isComposing || !hostApproved || !hostState.control) return;
       e.preventDefault();
       send({
         kind: "key",

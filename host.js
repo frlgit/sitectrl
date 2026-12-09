@@ -11,7 +11,10 @@ const targetTabEl = document.getElementById("target-tab");
 const refreshTabsBtn = document.getElementById("refresh-tabs-btn");
 const shareBtn = document.getElementById("share-btn");
 const stopBtn = document.getElementById("stop-btn");
+const allowAudioEl = document.getElementById("allow-audio");
+const allowScreenEl = document.getElementById("allow-screen");
 const allowControlEl = document.getElementById("allow-control");
+const localPreview = document.getElementById("local-preview");
 const remoteAudio = document.getElementById("remote-audio");
 const approvalBox = document.getElementById("approval-box");
 const approvalText = document.getElementById("approval-text");
@@ -22,15 +25,19 @@ let peer = null;
 let sessionPin = generateSessionPin();
 let failedPinAttempts = 0;
 
+let sessionActive = false;
+let selectedTabId = null;
+let attachedTabId = null;
+
 let currentCall = null;
 let dataConn = null;
 let pendingApproval = null;
 let verifiedCallerId = null;
 
+let micStream = null;
+let displayStream = null;
 let combinedStream = null;
-let rawStreams = [];
 let audioCtx = null;
-let attachedTabId = null;
 
 pinEl.textContent = sessionPin;
 
@@ -84,6 +91,16 @@ function sendAndClose(conn, payload) {
   else conn.on("open", finish);
 }
 
+function sendMediaState() {
+  if (!dataConn || !dataConn.open) return;
+  sendJson(dataConn, {
+    type: "MEDIA_STATE",
+    audio: allowAudioEl.checked,
+    screen: allowScreenEl.checked,
+    control: allowControlEl.checked
+  });
+}
+
 function hideApprovalPrompt() {
   approvalBox.style.display = "none";
   approvalText.textContent = "";
@@ -106,6 +123,15 @@ function teardownViewer(statusMessage) {
   if (statusMessage) setStatus(statusMessage);
 }
 
+async function attachDebuggerToTab(tabId) {
+  if (attachedTabId === tabId) return;
+  const res = await chrome.runtime.sendMessage({ type: "ATTACH_DEBUGGER", tabId });
+  if (!res?.ok) {
+    throw new Error(res?.error || "Debugger attach failed");
+  }
+  attachedTabId = tabId;
+}
+
 async function detachDebugger() {
   const tabId = attachedTabId;
   attachedTabId = null;
@@ -115,23 +141,27 @@ async function detachDebugger() {
   } catch {}
 }
 
+function stopStreamTracks(stream) {
+  if (!stream) return;
+  for (const track of stream.getTracks()) {
+    try { track.stop(); } catch {}
+  }
+}
+
 async function stopSession(statusMessage = "Session stopped.", isError = false) {
+  sessionActive = false;
+  selectedTabId = null;
   teardownViewer();
 
-  const streamsToStop = rawStreams;
-  rawStreams = [];
-  for (const stream of streamsToStop) {
-    for (const track of stream.getTracks()) {
-      try { track.stop(); } catch {}
-    }
-  }
+  stopStreamTracks(micStream);
+  stopStreamTracks(displayStream);
+  stopStreamTracks(combinedStream);
+  micStream = null;
+  displayStream = null;
+  combinedStream = null;
 
-  if (combinedStream) {
-    for (const track of combinedStream.getTracks()) {
-      try { track.stop(); } catch {}
-    }
-    combinedStream = null;
-  }
+  localPreview.srcObject = null;
+  localPreview.style.display = "none";
 
   if (audioCtx) {
     try { await audioCtx.close(); } catch {}
@@ -221,49 +251,129 @@ async function populateTabs() {
   if (preferred) targetTabEl.value = String(preferred.id);
 }
 
-function buildCombinedStream(displayStream, micStream) {
-  const videoTracks = displayStream.getVideoTracks();
-  const displayAudioTracks = displayStream.getAudioTracks();
-  const micAudioTracks = micStream.getAudioTracks();
+async function rebuildCombinedStream() {
+  if (audioCtx) {
+    try { await audioCtx.close(); } catch {}
+    audioCtx = null;
+  }
 
+  const videoTracks = displayStream ? displayStream.getVideoTracks() : [];
+  for (const t of videoTracks) t.enabled = allowScreenEl.checked;
+
+  const displayAudioTracks = displayStream ? displayStream.getAudioTracks() : [];
+  const micAudioTracks = micStream ? micStream.getAudioTracks() : [];
+  for (const t of [...displayAudioTracks, ...micAudioTracks]) {
+    t.enabled = allowAudioEl.checked;
+  }
+
+  let audioTracks = [];
   if (displayAudioTracks.length > 0 && micAudioTracks.length > 0) {
     audioCtx = new AudioContext();
     const dest = audioCtx.createMediaStreamDestination();
     audioCtx.createMediaStreamSource(new MediaStream(micAudioTracks)).connect(dest);
     audioCtx.createMediaStreamSource(new MediaStream(displayAudioTracks)).connect(dest);
-    return new MediaStream([...videoTracks, ...dest.stream.getAudioTracks()]);
+    audioTracks = dest.stream.getAudioTracks();
+  } else {
+    audioTracks = [...micAudioTracks, ...displayAudioTracks];
   }
 
-  return new MediaStream([...videoTracks, ...micAudioTracks, ...displayAudioTracks]);
+  for (const t of audioTracks) t.enabled = allowAudioEl.checked;
+
+  combinedStream = new MediaStream([...videoTracks, ...audioTracks]);
+
+  if (displayStream && videoTracks.length > 0) {
+    localPreview.srcObject = displayStream;
+    localPreview.style.display = "block";
+    localPreview.play().catch(() => {});
+  } else {
+    localPreview.srcObject = null;
+    localPreview.style.display = "none";
+  }
 }
 
 async function captureTargetTab(tabId) {
   const requestedTabId = Number(new URLSearchParams(location.search).get("tabId"));
+  const wantAudio = allowAudioEl.checked;
+
+  let stream = null;
+  let usedTabCapture = false;
+
   if (chrome.tabCapture?.getMediaStreamId && tabId === requestedTabId) {
     try {
       const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: streamId } },
-        video: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: streamId } }
-      });
-      return { stream, usedTabCapture: true };
+      const constraints = {
+        video: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: streamId } },
+        audio: wantAudio ? { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: streamId } } : false
+      };
+      stream = await navigator.mediaDevices.getUserMedia(constraints);
+      usedTabCapture = true;
     } catch {
-      // Fall back to getDisplayMedia if activeTab was not granted for tabCapture
+      stream = null;
     }
   }
 
-  const stream = await navigator.mediaDevices.getDisplayMedia({
-    video: { frameRate: 30 },
-    audio: true,
-    preferCurrentTab: false
+  if (!stream) {
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: 30 },
+      audio: wantAudio,
+      preferCurrentTab: false
+    });
+  }
+
+  const [videoTrack] = stream.getVideoTracks();
+  if (videoTrack) {
+    videoTrack.addEventListener("ended", () => {
+      if (!sessionActive) return;
+      stopStreamTracks(displayStream);
+      displayStream = null;
+      allowScreenEl.checked = false;
+      rebuildCombinedStream().then(() => {
+        sendMediaState();
+        if (verifiedCallerId) startMediaCallToViewer();
+        setStatus("Screen sharing ended.");
+      });
+    });
+  }
+
+  return { stream, usedTabCapture };
+}
+
+function startMediaCallToViewer() {
+  const prevCall = currentCall;
+  currentCall = null;
+  try { prevCall?.close(); } catch {}
+
+  if (!sessionActive || !verifiedCallerId || !combinedStream || combinedStream.getTracks().length === 0) {
+    if (verifiedCallerId) setStatus("Live! Control-only session active.");
+    return;
+  }
+
+  const call = peer.call(verifiedCallerId, combinedStream);
+  currentCall = call;
+
+  call.on("stream", (viewerStream) => {
+    if (call !== currentCall) return;
+    remoteAudio.srcObject = viewerStream;
+    remoteAudio.muted = !allowAudioEl.checked;
+    remoteAudio.play().catch(() => {});
+    setStatus("Live! Viewer connected.");
   });
-  return { stream, usedTabCapture: false };
+
+  call.on("close", () => {
+    if (call !== currentCall) return;
+    teardownViewer("Call ended. Ready for a new viewer.");
+  });
+
+  call.on("error", (err) => {
+    if (call !== currentCall) return;
+    teardownViewer("Call error: " + (err?.message || "media failed"));
+  });
 }
 
 function attachVerifiedViewerHandlers(conn) {
   verifiedCallerId = conn.peer;
   dataConn = conn;
-  setStatus("Viewer approved! Connecting voice & video...");
+  setStatus("Viewer approved! Starting media stream...");
 
   conn.on("data", (msg) => {
     if (conn !== dataConn || !allowControlEl.checked || attachedTabId == null) return;
@@ -294,8 +404,8 @@ function initPeer() {
 
   peer.on("open", (id) => {
     peerIdEl.textContent = id;
-    if (!combinedStream) shareBtn.disabled = false;
-    setStatus("Pick a tab and start sharing.");
+    if (!sessionActive) shareBtn.disabled = false;
+    setStatus("Pick a tab, choose options, and start session.");
   });
 
   peer.on("error", (err) => {
@@ -303,13 +413,13 @@ function initPeer() {
   });
 
   peer.on("disconnected", () => {
-    if (!combinedStream) shareBtn.disabled = true;
+    if (!sessionActive) shareBtn.disabled = true;
     setStatus("Disconnected from signaling server.", true);
   });
 
   peer.on("connection", (conn) => {
-    if (!combinedStream) {
-      sendAndClose(conn, { type: "REJECTED", reason: "Host is not sharing." });
+    if (!sessionActive) {
+      sendAndClose(conn, { type: "REJECTED", reason: "Host has not started a session." });
       return;
     }
 
@@ -371,35 +481,9 @@ function initPeer() {
 
       failedPinAttempts = 0;
       pendingApproval = { conn };
-      approvalText.textContent = `Viewer (${conn.peer.slice(0, 10)}...) entered the correct PIN. Allow view, 2-way voice, and control?`;
+      approvalText.textContent = `Viewer (${conn.peer.slice(0, 10)}...) entered the correct PIN. Allow access?`;
       approvalBox.style.display = "block";
       setStatus("Waiting for your approval...");
-    });
-  });
-
-  peer.on("call", (call) => {
-    if (!combinedStream || call.peer !== verifiedCallerId || currentCall) {
-      try { call.close(); } catch {}
-      return;
-    }
-
-    currentCall = call;
-    call.answer(combinedStream);
-
-    call.on("stream", (viewerStream) => {
-      if (call !== currentCall) return;
-      remoteAudio.srcObject = viewerStream;
-      setStatus("Live! Encrypted screen sharing & 2-way voice active.");
-    });
-
-    call.on("close", () => {
-      if (call !== currentCall) return;
-      teardownViewer("Call ended. Ready for a new viewer.");
-    });
-
-    call.on("error", (err) => {
-      if (call !== currentCall) return;
-      teardownViewer("Call error: " + (err?.message || "media failed"));
     });
   });
 }
@@ -408,12 +492,18 @@ approveBtn.addEventListener("click", () => {
   if (!pendingApproval) return;
   const { conn } = pendingApproval;
   hideApprovalPrompt();
-  if (!conn.open || !combinedStream) {
+  if (!conn.open || !sessionActive) {
     sendAndClose(conn, { type: "REJECTED", reason: "Session unavailable." });
     return;
   }
   attachVerifiedViewerHandlers(conn);
-  sendJson(conn, { type: "APPROVED" });
+  sendJson(conn, {
+    type: "APPROVED",
+    audio: allowAudioEl.checked,
+    screen: allowScreenEl.checked,
+    control: allowControlEl.checked
+  });
+  startMediaCallToViewer();
 });
 
 declineBtn.addEventListener("click", () => {
@@ -424,56 +514,128 @@ declineBtn.addEventListener("click", () => {
   setStatus("Viewer declined. Ready for a new viewer.");
 });
 
+allowAudioEl.addEventListener("change", async () => {
+  remoteAudio.muted = !allowAudioEl.checked;
+  if (!sessionActive) return;
+
+  if (allowAudioEl.checked && !micStream) {
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      await rebuildCombinedStream();
+      if (verifiedCallerId) startMediaCallToViewer();
+    } catch (err) {
+      allowAudioEl.checked = false;
+      remoteAudio.muted = true;
+      setStatus("Microphone error: " + (err?.message || "permission denied"), true);
+      return;
+    }
+  } else {
+    for (const t of [
+      ...(micStream ? micStream.getAudioTracks() : []),
+      ...(displayStream ? displayStream.getAudioTracks() : []),
+      ...(combinedStream ? combinedStream.getAudioTracks() : [])
+    ]) {
+      t.enabled = allowAudioEl.checked;
+    }
+  }
+
+  sendMediaState();
+});
+
+allowScreenEl.addEventListener("change", async () => {
+  if (!sessionActive) return;
+
+  if (allowScreenEl.checked && !displayStream) {
+    try {
+      const capture = await captureTargetTab(selectedTabId);
+      displayStream = capture.stream;
+      await rebuildCombinedStream();
+      if (verifiedCallerId) startMediaCallToViewer();
+    } catch (err) {
+      allowScreenEl.checked = false;
+      setStatus("Screen capture error: " + (err?.message || "cancelled"), true);
+      return;
+    }
+  } else {
+    for (const t of [
+      ...(displayStream ? displayStream.getVideoTracks() : []),
+      ...(combinedStream ? combinedStream.getVideoTracks() : [])
+    ]) {
+      t.enabled = allowScreenEl.checked;
+    }
+  }
+
+  sendMediaState();
+});
+
+allowControlEl.addEventListener("change", async () => {
+  if (!sessionActive) return;
+
+  if (allowControlEl.checked) {
+    try {
+      await attachDebuggerToTab(selectedTabId);
+    } catch (err) {
+      allowControlEl.checked = false;
+      setStatus("Debugger attach failed: " + (err?.message || "error"), true);
+      return;
+    }
+  } else {
+    await detachDebugger();
+  }
+
+  sendMediaState();
+});
+
 refreshTabsBtn.addEventListener("click", () => {
   populateTabs().catch((err) => setStatus("Failed to list tabs: " + err.message, true));
 });
 
 shareBtn.addEventListener("click", async () => {
+  if (!allowAudioEl.checked && !allowScreenEl.checked && !allowControlEl.checked) {
+    setStatus("Enable at least one option (Audio, Screen Share, or Screen Control).", true);
+    return;
+  }
+
   const tabId = Number(targetTabEl.value);
-  if (!tabId) {
+  if ((allowScreenEl.checked || allowControlEl.checked) && !tabId) {
     setStatus("Select a valid http(s) tab first.", true);
     return;
   }
 
   shareBtn.disabled = true;
-  let micStream = null;
-  let displayStream = null;
+  selectedTabId = tabId || null;
 
   try {
-    micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-    rawStreams.push(micStream);
-
-    const capture = await captureTargetTab(tabId);
-    displayStream = capture.stream;
-    rawStreams.push(displayStream);
-
-    const attachRes = await chrome.runtime.sendMessage({ type: "ATTACH_DEBUGGER", tabId });
-    if (!attachRes?.ok) {
-      throw new Error(attachRes?.error || "Debugger attach failed");
+    if (allowAudioEl.checked) {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
     }
-    attachedTabId = tabId;
 
-    combinedStream = buildCombinedStream(displayStream, micStream);
-
-    const [videoTrack] = displayStream.getVideoTracks();
-    if (videoTrack) {
-      videoTrack.addEventListener("ended", () => {
-        if (combinedStream) stopSession("Screen sharing ended.");
-      });
+    let usedTabCapture = true;
+    if (allowScreenEl.checked) {
+      const capture = await captureTargetTab(selectedTabId);
+      displayStream = capture.stream;
+      usedTabCapture = capture.usedTabCapture;
     }
+
+    if (allowControlEl.checked) {
+      await attachDebuggerToTab(selectedTabId);
+    }
+
+    await rebuildCombinedStream();
+    sessionActive = true;
 
     stopBtn.disabled = false;
     targetTabEl.disabled = true;
     refreshTabsBtn.disabled = true;
 
-    const surface = videoTrack?.getSettings?.().displaySurface;
-    if (!capture.usedTabCapture && surface && surface !== "browser") {
+    const surface = displayStream?.getVideoTracks()?.[0]?.getSettings?.().displaySurface;
+    if (allowScreenEl.checked && !usedTabCapture && surface && surface !== "browser") {
       setStatus("Ready! Note: shared surface is not a browser tab, so control targets the selected tab.");
     } else {
       setStatus("Ready! Share your Host ID and Session PIN with the viewer.");
     }
   } catch (err) {
-    await stopSession("Error: " + (err?.message || "Failed to start sharing"), true);
+    await stopSession("Error: " + (err?.message || "Failed to start session"), true);
   }
 });
 
@@ -483,7 +645,12 @@ stopBtn.addEventListener("click", () => {
 
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg?.type === "DEBUGGER_DETACHED" && msg.tabId === attachedTabId) {
-    stopSession("Debugger detached (" + (msg.reason || "closed") + ").");
+    attachedTabId = null;
+    if (sessionActive) {
+      allowControlEl.checked = false;
+      sendMediaState();
+      setStatus("Remote control stopped: debugger detached (" + (msg.reason || "closed") + ").");
+    }
   }
 });
 
