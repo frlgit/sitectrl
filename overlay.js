@@ -167,6 +167,40 @@
       .btn-stop:hover:not(:disabled) { background: #b91c1c; }
       .btn-approve { background: #16a34a; padding: 6px 10px; font-size: 12px; }
       .btn-decline { background: #4b5563; padding: 6px 10px; font-size: 12px; }
+      .clients-box {
+        background: rgba(255, 255, 255, 0.04);
+        border-radius: 8px;
+        padding: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .clients-hdr { color: #9ca3af; font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
+      .client-empty { color: #9ca3af; font-size: 12px; }
+      .client-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        background: rgba(34, 197, 94, 0.14);
+        border: 1px solid rgba(34, 197, 94, 0.35);
+        border-radius: 6px;
+        padding: 5px 8px;
+        font-size: 12px;
+      }
+      .client-name { font-weight: 600; color: #dcfce7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .kick-btn {
+        appearance: none;
+        border: 1px solid rgba(239, 68, 68, 0.5);
+        background: rgba(220, 38, 38, 0.25);
+        color: #fecaca;
+        border-radius: 6px;
+        padding: 3px 7px;
+        font-size: 11px;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .kick-btn:hover { background: rgba(220, 38, 38, 0.45); }
 
       .launcher {
         position: relative;
@@ -216,9 +250,9 @@
           <div class="cred-row">
             <div>
               <div class="cred-label">Host ID</div>
-              <div class="cred-val" id="host-id">Connecting...</div>
+              <div class="cred-val" id="host-id">Not started</div>
             </div>
-            <button type="button" class="copy-btn" id="copy-id">Copy</button>
+            <button type="button" class="copy-btn" id="copy-id" disabled>Copy</button>
           </div>
 
           <div class="cred-row">
@@ -226,10 +260,10 @@
               <div class="cred-label">Session PIN</div>
               <div class="cred-val pin-val" id="session-pin">------</div>
             </div>
-            <button type="button" class="copy-btn" id="copy-pin">Copy</button>
+            <button type="button" class="copy-btn" id="copy-pin" disabled>Copy</button>
           </div>
 
-          <div class="status" id="status">Initializing...</div>
+          <div class="status" id="status">Click Start Session to generate Host ID &amp; PIN.</div>
           <button type="button" class="grant-btn" id="btn-grant-mic">Grant Mic Permission</button>
 
           <div class="approval" id="approval-box">
@@ -240,6 +274,11 @@
             </div>
           </div>
 
+          <div class="clients-box">
+            <div class="clients-hdr">Connected Clients</div>
+            <div id="client-list" class="client-empty">No client connected</div>
+          </div>
+
           <div class="checks">
             <label class="chk"><input type="checkbox" id="chk-mic" checked /> Mic (Host Voice)</label>
             <label class="chk"><input type="checkbox" id="chk-screen" checked /> Screen Share</label>
@@ -247,7 +286,7 @@
           </div>
 
           <div class="actions">
-            <button type="button" class="btn btn-start" id="btn-start" disabled>Start Session</button>
+            <button type="button" class="btn btn-start" id="btn-start">Start Session</button>
             <button type="button" class="btn btn-stop" id="btn-stop" disabled>Stop Session</button>
           </div>
         </div>
@@ -281,23 +320,49 @@
   const approvalText = shadow.getElementById("approval-text");
   const approveBtn = shadow.getElementById("btn-approve");
   const declineBtn = shadow.getElementById("btn-decline");
+  const clientListEl = shadow.getElementById("client-list");
   const chkMic = shadow.getElementById("chk-mic");
   const chkScreen = shadow.getElementById("chk-screen");
   const chkControl = shadow.getElementById("chk-control");
   const startBtn = shadow.getElementById("btn-start");
   const stopBtn = shadow.getElementById("btn-stop");
 
+  const SAFE_CURSORS = new Set([
+    "default", "pointer", "text", "move", "grab", "grabbing", "crosshair",
+    "wait", "progress", "not-allowed", "no-drop", "help", "zoom-in", "zoom-out",
+    "col-resize", "row-resize", "n-resize", "s-resize", "e-resize", "w-resize",
+    "ne-resize", "nw-resize", "se-resize", "sw-resize", "ew-resize", "ns-resize",
+    "nesw-resize", "nwse-resize", "all-scroll", "cell", "copy", "alias",
+    "context-menu", "vertical-text", "none"
+  ]);
+
   let isOpen = true;
   let currentState = null;
   let lastPendingViewer = null;
   let suppressNextLauncherClick = false;
+  let lastReportedCursor = "default";
+  let pendingCursorTarget = null;
+  let cursorRafId = null;
+
+  function clampWidgetPosition() {
+    if (!hostEl.isConnected || !hostEl.style.left || hostEl.style.left === "auto") return;
+    const rect = hostEl.getBoundingClientRect();
+    const maxLeft = Math.max(0, window.innerWidth - rect.width);
+    const maxTop = Math.max(0, window.innerHeight - rect.height);
+    const clampedLeft = Math.min(maxLeft, Math.max(0, rect.left));
+    const clampedTop = Math.min(maxTop, Math.max(0, rect.top));
+    hostEl.style.left = `${clampedLeft}px`;
+    hostEl.style.top = `${clampedTop}px`;
+  }
 
   function reportBounds() {
     if (!hostEl.isConnected) return;
+    clampWidgetPosition();
     const r = wrapEl.getBoundingClientRect();
     chrome.runtime.sendMessage({
       type: "HUD_BOUNDS",
-      bounds: { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+      bounds: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+      viewport: { width: window.innerWidth, height: window.innerHeight }
     }).catch(() => {});
   }
 
@@ -315,8 +380,10 @@
     if (!state) return;
     currentState = state;
 
-    hostIdEl.textContent = state.peerId || "Connecting...";
+    hostIdEl.textContent = state.peerId || (state.isStarting ? "Generating..." : "Not started");
     pinEl.textContent = state.sessionPin || "------";
+    copyIdBtn.disabled = !state.peerId;
+    copyPinBtn.disabled = !state.sessionPin;
     statusEl.textContent = state.status || "";
     statusEl.classList.toggle("error", !!state.isError);
     grantMicBtn.style.display = state.needsMicPermission ? "block" : "none";
@@ -325,12 +392,13 @@
     chkScreen.checked = !!state.screen;
     chkControl.checked = !!state.control;
 
-    startBtn.disabled = !!state.sessionActive || !state.peerId;
-    stopBtn.disabled = !state.sessionActive;
-    closeBtn.style.display = state.sessionActive ? "none" : "grid";
+    startBtn.disabled = !!state.sessionActive || !!state.isStarting;
+    stopBtn.disabled = !state.sessionActive && !state.isStarting;
+    closeBtn.style.display = (state.sessionActive || state.isStarting) ? "none" : "grid";
 
     if (state.pendingViewerId) {
-      approvalText.textContent = `Viewer (${state.pendingViewerId.slice(0, 10)}...) entered the right PIN.`;
+      const name = state.pendingViewerName || "Viewer";
+      approvalText.textContent = `${name} (${state.pendingViewerId.slice(0, 10)}...) entered the right PIN.`;
       approvalBox.classList.add("show");
       // Auto-expand card if a new viewer approval request arrives while collapsed
       if (state.pendingViewerId !== lastPendingViewer && !isOpen) {
@@ -341,10 +409,37 @@
     }
     lastPendingViewer = state.pendingViewerId || null;
 
+    clientListEl.innerHTML = "";
+    if (state.connectedClient) {
+      clientListEl.className = "";
+      const row = document.createElement("div");
+      row.className = "client-item";
+      const label = document.createElement("span");
+      label.className = "client-name";
+      label.textContent = `${state.connectedClient.name} (${state.connectedClient.id.slice(0, 8)}...)`;
+      const kick = document.createElement("button");
+      kick.type = "button";
+      kick.className = "kick-btn";
+      kick.textContent = "Disconnect";
+      kick.addEventListener("click", () => {
+        chrome.runtime.sendMessage({ type: "UI_DISCONNECT_VIEWER" }).catch(() => {});
+      });
+      row.appendChild(label);
+      row.appendChild(kick);
+      clientListEl.appendChild(row);
+    } else {
+      clientListEl.className = "client-empty";
+      clientListEl.textContent = "No client connected";
+    }
+
     statusDotEl.className = "dot";
     if (state.pendingViewerId) statusDotEl.classList.add("pending");
     else if (state.viewerConnected) statusDotEl.classList.add("live");
     else if (state.sessionActive) statusDotEl.classList.add("ready");
+
+    if (!state.sessionActive || !state.viewerConnected || !state.control) {
+      lastReportedCursor = "default";
+    }
 
     requestAnimationFrame(reportBounds);
   }
@@ -385,7 +480,7 @@
     if (!res?.ok) {
       statusEl.textContent = res?.error || "Failed to start session.";
       statusEl.classList.add("error");
-      startBtn.disabled = !currentState?.peerId;
+      startBtn.disabled = !!currentState?.sessionActive || !!currentState?.isStarting;
     }
   });
 
@@ -464,17 +559,55 @@
     reportBounds();
   }
 
+  function resolveCursorForElement(el) {
+    if (!(el instanceof Element) || el === hostEl) return "default";
+    const raw = getComputedStyle(el).cursor;
+    if (raw && raw !== "auto") {
+      // Handle comma-separated fallbacks like `url(...), pointer` by checking the trailing keyword
+      const keyword = raw.split(",").pop().trim().toLowerCase();
+      if (SAFE_CURSORS.has(keyword)) return keyword;
+    }
+    if (el.closest("a[href]")) return "pointer";
+    if (el.matches("textarea, [contenteditable=''], [contenteditable='true'], input:not([type='button']):not([type='submit']):not([type='reset']):not([type='checkbox']):not([type='radio']):not([type='range']):not([type='color']):not([type='file']):not([type='image'])")) {
+      return "text";
+    }
+    return "default";
+  }
+
+  function onPageMouseMove(e) {
+    if (!currentState?.sessionActive || !currentState?.viewerConnected || !currentState?.control) return;
+    pendingCursorTarget = e.target;
+    if (cursorRafId !== null) return;
+    cursorRafId = requestAnimationFrame(() => {
+      cursorRafId = null;
+      const target = pendingCursorTarget;
+      pendingCursorTarget = null;
+      const nextCursor = resolveCursorForElement(target);
+      if (nextCursor === lastReportedCursor) return;
+      lastReportedCursor = nextCursor;
+      chrome.runtime.sendMessage({ type: "HOST_CURSOR", cursor: nextCursor }).catch(() => {});
+    });
+  }
+
   window.addEventListener("mousemove", onMouseMove);
   window.addEventListener("mouseup", onMouseUp);
   window.addEventListener("resize", reportBounds);
+  window.visualViewport?.addEventListener("resize", reportBounds);
+  document.addEventListener("mousemove", onPageMouseMove, { passive: true, capture: true });
 
   const resizeObserver = new ResizeObserver(reportBounds);
   resizeObserver.observe(wrapEl);
 
   function cleanup() {
+    if (cursorRafId !== null) {
+      cancelAnimationFrame(cursorRafId);
+      cursorRafId = null;
+    }
     window.removeEventListener("mousemove", onMouseMove);
     window.removeEventListener("mouseup", onMouseUp);
     window.removeEventListener("resize", reportBounds);
+    window.visualViewport?.removeEventListener("resize", reportBounds);
+    document.removeEventListener("mousemove", onPageMouseMove, { capture: true });
     resizeObserver.disconnect();
     chrome.runtime.onMessage.removeListener(onMessage);
     hostEl.remove();

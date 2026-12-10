@@ -1,5 +1,6 @@
 const MAX_PIN_ATTEMPTS = 5;
 const AUTH_TIMEOUT_MS = 10000;
+const PEER_OPEN_TIMEOUT_MS = 12000;
 const VALID_MOUSE_EVENTS = new Set(["mousePressed", "mouseReleased", "mouseMoved", "mouseWheel"]);
 const VALID_MOUSE_BUTTONS = new Set(["left", "middle", "right"]);
 const VALID_KEY_EVENTS = new Set(["keyDown", "keyUp", "char"]);
@@ -8,12 +9,13 @@ const remoteAudio = document.getElementById("remote-audio");
 
 let peer = null;
 let peerId = null;
-let sessionPin = generateSessionPin();
+let sessionPin = null;
 let failedPinAttempts = 0;
 
 let sessionActive = false;
+let isStarting = false;
 let sharedTabId = null;
-let statusMessage = "Connecting to signaling server...";
+let statusMessage = "Click Start Session to generate Host ID & PIN.";
 let statusIsError = false;
 let needsMicPermission = false;
 
@@ -23,9 +25,9 @@ let controlEnabled = true;
 
 let currentCall = null;
 let dataConn = null;
-let fastConn = null;
 let pendingApproval = null;
 let verifiedCallerId = null;
+let connectedClient = null;
 
 let micStream = null;
 let displayStream = null;
@@ -45,6 +47,12 @@ function generateSessionPin() {
   return String((value % range) + 100000);
 }
 
+function sanitizeClientName(raw) {
+  if (typeof raw !== "string") return "Viewer";
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 32);
+  return cleaned || "Viewer";
+}
+
 function buildState() {
   return {
     peerId,
@@ -52,12 +60,15 @@ function buildState() {
     status: statusMessage,
     isError: statusIsError,
     sessionActive,
+    isStarting,
     sharedTabId,
     mic: micEnabled,
     screen: screenEnabled,
     control: controlEnabled,
     viewerConnected: Boolean(verifiedCallerId),
+    connectedClient,
     pendingViewerId: pendingApproval ? pendingApproval.conn.peer : null,
+    pendingViewerName: pendingApproval ? pendingApproval.name : null,
     needsMicPermission
   };
 }
@@ -127,18 +138,16 @@ function stopStreamTracks(stream) {
 function teardownViewer(message) {
   const oldCall = currentCall;
   const oldConn = dataConn;
-  const oldFast = fastConn;
   const oldPending = pendingApproval?.conn;
   currentCall = null;
   dataConn = null;
-  fastConn = null;
   pendingApproval = null;
   verifiedCallerId = null;
+  connectedClient = null;
   remoteAudio.srcObject = null;
 
   try { oldPending?.close(); } catch {}
   try { oldCall?.close(); } catch {}
-  try { oldFast?.close(); } catch {}
   try { oldConn?.close(); } catch {}
 
   if (message) setStatus(message);
@@ -146,9 +155,17 @@ function teardownViewer(message) {
 }
 
 async function stopSession(message = "Session stopped.", isError = false) {
+  isStarting = false;
   sessionActive = false;
   sharedTabId = null;
   teardownViewer();
+
+  const oldPeer = peer;
+  peer = null;
+  peerId = null;
+  sessionPin = null;
+  failedPinAttempts = 0;
+  try { oldPeer?.destroy(); } catch {}
 
   stopStreamTracks(micStream);
   stopStreamTracks(displayStream);
@@ -247,23 +264,12 @@ async function rebuildCombinedStream() {
 
 async function captureTabStream(streamId) {
   const stream = await navigator.mediaDevices.getUserMedia({
-    video: {
-      mandatory: {
-        chromeMediaSource: "tab",
-        chromeMediaSourceId: streamId,
-        maxWidth: 1600,
-        maxHeight: 900,
-        maxFrameRate: 30
-      }
-    },
+    video: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: streamId } },
     audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: streamId } }
   });
 
   const [videoTrack] = stream.getVideoTracks();
   if (videoTrack) {
-    if ("contentHint" in videoTrack) {
-      videoTrack.contentHint = "detail";
-    }
     videoTrack.addEventListener("ended", () => {
       if (!sessionActive) return;
       stopStreamTracks(displayStream);
@@ -305,10 +311,9 @@ function tuneCallSenders(call) {
       }
       if (sender.track.kind === "video") {
         params.degradationPreference = "maintain-framerate";
-        params.encodings[0].maxBitrate = 2_000_000;
-        params.encodings[0].maxFramerate = 30;
+        params.encodings[0].maxBitrate = 2_500_000;
       } else if (sender.track.kind === "audio") {
-        params.encodings[0].maxBitrate = 48_000;
+        params.encodings[0].maxBitrate = 64_000;
       }
       sender.setParameters(params).catch(() => {});
     } catch {}
@@ -360,10 +365,11 @@ function forwardInput(msg) {
   }).catch(() => {});
 }
 
-function attachVerifiedViewerHandlers(conn) {
+function attachVerifiedViewerHandlers(conn, name) {
   verifiedCallerId = conn.peer;
+  connectedClient = { id: conn.peer, name: sanitizeClientName(name) };
   dataConn = conn;
-  setStatus("Viewer approved! Starting media stream...");
+  setStatus(`${connectedClient.name} approved! Starting media stream...`);
 
   conn.on("data", (msg) => {
     if (conn !== dataConn) return;
@@ -381,104 +387,55 @@ function attachVerifiedViewerHandlers(conn) {
   });
 }
 
-function initPeer() {
+function createPeerSession() {
   if (typeof Peer === "undefined") {
-    setStatus("Missing peerjs.min.js in extension folder.", true);
-    return;
+    return Promise.reject(new Error("Missing peerjs.min.js in extension folder."));
   }
 
-  peer = new Peer();
+  const oldPeer = peer;
+  peer = null;
+  peerId = null;
+  try { oldPeer?.destroy(); } catch {}
 
-  peer.on("open", (id) => {
-    peerId = id;
-    if (!sessionActive) setStatus("Ready to share this tab.");
-    else publishState();
-  });
+  return new Promise((resolve, reject) => {
+    const p = new Peer();
+    peer = p;
+    let opened = false;
 
-  peer.on("error", (err) => {
-    setStatus("Peer error: " + (err?.message || err?.type || "unknown"), true);
-  });
+    const openTimer = setTimeout(() => {
+      if (opened) return;
+      try { p.destroy(); } catch {}
+      if (peer === p) peer = null;
+      reject(new Error("Timed out connecting to signaling server."));
+    }, PEER_OPEN_TIMEOUT_MS);
 
-  peer.on("disconnected", () => {
-    setStatus("Disconnected from signaling server.", true);
-  });
+    p.on("open", (id) => {
+      if (peer !== p) return;
+      opened = true;
+      clearTimeout(openTimer);
+      peerId = id;
+      resolve(id);
+    });
 
-  peer.on("connection", (conn) => {
-    if (!sessionActive) {
-      sendAndClose(conn, { type: "REJECTED", reason: "Host has not started a session." });
-      return;
-    }
-
-    // Secondary unreliable DataChannel for low-latency mouseMoved updates from verified viewer
-    if (conn.label === "fast-input") {
-      if (!verifiedCallerId || conn.peer !== verifiedCallerId || fastConn) {
-        try { conn.close(); } catch {}
-        return;
-      }
-      fastConn = conn;
-      conn.on("data", (msg) => {
-        if (conn !== fastConn) return;
-        if (msg?.kind === "mouse" && msg.eventType === "mouseMoved") {
-          forwardInput(msg);
-        }
-      });
-      conn.on("close", () => {
-        if (conn === fastConn) fastConn = null;
-      });
-      conn.on("error", () => {
-        if (conn === fastConn) fastConn = null;
-      });
-      return;
-    }
-
-    if (verifiedCallerId || pendingApproval) {
-      sendAndClose(conn, { type: "REJECTED", reason: "Host is busy with another viewer." });
-      return;
-    }
-
-    let settled = false;
-    const authTimer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      sendAndClose(conn, { type: "REJECTED", reason: "Authentication timed out." });
-    }, AUTH_TIMEOUT_MS);
-
-    conn.on("close", () => {
-      clearTimeout(authTimer);
-      if (pendingApproval?.conn === conn) {
-        pendingApproval = null;
-        setStatus("Viewer cancelled before approval.");
+    p.on("error", (err) => {
+      if (peer !== p) return;
+      const msg = "Peer error: " + (err?.message || err?.type || "unknown");
+      if (!opened) {
+        clearTimeout(openTimer);
+        reject(new Error(msg));
+      } else {
+        setStatus(msg, true);
       }
     });
 
-    conn.on("error", () => {
-      clearTimeout(authTimer);
-      if (pendingApproval?.conn === conn) {
-        pendingApproval = null;
-        setStatus("Viewer connection failed before approval.", true);
-      }
+    p.on("disconnected", () => {
+      if (peer !== p) return;
+      if (sessionActive) setStatus("Disconnected from signaling server.", true);
     });
 
-    conn.on("data", (msg) => {
-      if (settled) return;
-      if (msg?.type !== "AUTH" || typeof msg.pin !== "string") {
-        settled = true;
-        clearTimeout(authTimer);
-        sendAndClose(conn, { type: "REJECTED", reason: "Authentication required." });
-        return;
-      }
-
-      settled = true;
-      clearTimeout(authTimer);
-
-      if (msg.pin !== sessionPin) {
-        failedPinAttempts += 1;
-        if (failedPinAttempts >= MAX_PIN_ATTEMPTS) {
-          rotatePin("Too many invalid PIN attempts. Session PIN was rotated.");
-          sendAndClose(conn, { type: "REJECTED", reason: "Too many invalid attempts. PIN rotated." });
-        } else {
-          sendAndClose(conn, { type: "REJECTED", reason: "Invalid PIN." });
-        }
+    p.on("connection", (conn) => {
+      if (peer !== p || !sessionActive) {
+        sendAndClose(conn, { type: "REJECTED", reason: "Host has not started a session." });
         return;
       }
 
@@ -487,20 +444,90 @@ function initPeer() {
         return;
       }
 
-      failedPinAttempts = 0;
-      pendingApproval = { conn };
-      setStatus("Viewer entered the right PIN — approve or decline.");
+      let settled = false;
+      const authTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        sendAndClose(conn, { type: "REJECTED", reason: "Authentication timed out." });
+      }, AUTH_TIMEOUT_MS);
+
+      conn.on("close", () => {
+        clearTimeout(authTimer);
+        if (pendingApproval?.conn === conn) {
+          pendingApproval = null;
+          setStatus("Viewer cancelled before approval.");
+        }
+      });
+
+      conn.on("error", () => {
+        clearTimeout(authTimer);
+        if (pendingApproval?.conn === conn) {
+          pendingApproval = null;
+          setStatus("Viewer connection failed before approval.", true);
+        }
+      });
+
+      conn.on("data", (msg) => {
+        if (settled) return;
+        if (msg?.type !== "AUTH" || typeof msg.pin !== "string") {
+          settled = true;
+          clearTimeout(authTimer);
+          sendAndClose(conn, { type: "REJECTED", reason: "Authentication required." });
+          return;
+        }
+
+        settled = true;
+        clearTimeout(authTimer);
+
+        if (msg.pin !== sessionPin) {
+          failedPinAttempts += 1;
+          if (failedPinAttempts >= MAX_PIN_ATTEMPTS) {
+            rotatePin("Too many invalid PIN attempts. Session PIN was rotated.");
+            sendAndClose(conn, { type: "REJECTED", reason: "Too many invalid attempts. PIN rotated." });
+          } else {
+            sendAndClose(conn, { type: "REJECTED", reason: "Invalid PIN." });
+          }
+          return;
+        }
+
+        if (verifiedCallerId || pendingApproval) {
+          sendAndClose(conn, { type: "REJECTED", reason: "Host is busy with another viewer." });
+          return;
+        }
+
+        const clientName = sanitizeClientName(msg.name);
+        failedPinAttempts = 0;
+        pendingApproval = { conn, name: clientName };
+        setStatus(`${clientName} entered the right PIN — approve or decline.`);
+      });
     });
   });
 }
 
 async function handleStartSession({ tabId, streamId, mic, screen, control }) {
-  if (sessionActive) return { ok: true };
+  if (sessionActive || isStarting) {
+    return { ok: false, error: "Only one host session is allowed at a time." };
+  }
 
+  isStarting = true;
   micEnabled = !!mic;
   screenEnabled = !!screen;
   controlEnabled = !!control;
   sharedTabId = tabId;
+  sessionPin = generateSessionPin();
+  failedPinAttempts = 0;
+  setStatus("Generating Host ID & starting session...");
+
+  try {
+    await createPeerSession();
+  } catch (err) {
+    await stopSession(err?.message || "Failed to generate Host ID.", true);
+    return { ok: false, error: statusMessage };
+  }
+  if (!isStarting) {
+    await stopSession();
+    return { ok: false, error: "Session cancelled." };
+  }
 
   let micNotice = false;
   if (micEnabled) {
@@ -511,6 +538,10 @@ async function handleStartSession({ tabId, streamId, mic, screen, control }) {
       micNotice = true;
     }
   }
+  if (!isStarting) {
+    await stopSession();
+    return { ok: false, error: "Session cancelled." };
+  }
 
   if (screenEnabled && streamId) {
     try {
@@ -520,8 +551,13 @@ async function handleStartSession({ tabId, streamId, mic, screen, control }) {
       return { ok: false, error: statusMessage };
     }
   }
+  if (!isStarting) {
+    await stopSession();
+    return { ok: false, error: "Session cancelled." };
+  }
 
   await rebuildCombinedStream();
+  isStarting = false;
   sessionActive = true;
 
   if (micNotice && needsMicPermission) {
@@ -640,12 +676,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return false;
   }
 
+  if (msg.type === "OFFSCREEN_HOST_CURSOR") {
+    if (sessionActive && dataConn?.open && typeof msg.cursor === "string") {
+      sendJson(dataConn, { type: "CURSOR", cursor: msg.cursor });
+    }
+    return false;
+  }
+
   if (msg.type === "OFFSCREEN_APPROVE_VIEWER") {
     if (!pendingApproval) {
       sendResponse({ ok: false });
       return false;
     }
-    const { conn } = pendingApproval;
+    const { conn, name } = pendingApproval;
     pendingApproval = null;
     if (!conn.open || !sessionActive) {
       sendAndClose(conn, { type: "REJECTED", reason: "Session unavailable." });
@@ -653,7 +696,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sendResponse({ ok: false });
       return false;
     }
-    attachVerifiedViewerHandlers(conn);
+    attachVerifiedViewerHandlers(conn, name);
     sendJson(conn, {
       type: "APPROVED",
       mic: micEnabled,
@@ -676,7 +719,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return false;
   }
 
+  if (msg.type === "OFFSCREEN_DISCONNECT_VIEWER") {
+    if (verifiedCallerId || dataConn || currentCall) {
+      if (dataConn?.open) {
+        sendAndClose(dataConn, { type: "REJECTED", reason: "Disconnected by host." });
+      }
+      teardownViewer("Viewer disconnected by host. Ready for a new viewer.");
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
   return false;
 });
-
-initPeer();

@@ -8,7 +8,7 @@
     body { margin: 0; background: #111; color: #fff; font-family: system-ui, sans-serif; display: flex; flex-direction: column; height: 100vh; }
     #bar { padding: 10px; background: #222; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
     #stage { position: relative; flex: 1; min-height: 0; display: flex; }
-    #screen { flex: 1; width: 100%; height: 100%; object-fit: contain; outline: none; cursor: crosshair; user-select: none; background: #000; }
+    #screen { flex: 1; width: 100%; height: 100%; object-fit: contain; outline: none; cursor: default; user-select: none; background: #000; }
     #overlay { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; pointer-events: none; color: #ccc; font-size: 18px; background: rgba(0, 0, 0, 0.55); }
     button { padding: 6px 12px; cursor: pointer; border-radius: 4px; border: 1px solid #555; background: #333; color: #fff; }
     button:disabled { opacity: 0.55; cursor: not-allowed; }
@@ -19,6 +19,7 @@
 </head>
 <body>
   <div id="bar">
+    <input id="client-name" placeholder="Your Name" size="16" maxlength="32" />
     <input id="host-id" placeholder="Paste Host ID" size="34" />
     <input id="pin" placeholder="6-digit PIN" size="10" maxlength="6" inputmode="numeric" />
     <button id="connect-btn" disabled>Connect</button>
@@ -42,22 +43,32 @@
     const disconnectBtn = document.getElementById("disconnect-btn");
     const micBtn = document.getElementById("mic-btn");
     const unmuteBtn = document.getElementById("unmute-btn");
+    const clientNameInput = document.getElementById("client-name");
     const hostIdInput = document.getElementById("host-id");
     const pinInput = document.getElementById("pin");
 
     let peer = null;
     let dataConn = null;
-    let fastConn = null;
     let currentCall = null;
     let pendingIncomingCall = null;
     let micStream = null;
     let silentAudioCtx = null;
     let silentStream = null;
 
+    const SAFE_CURSORS = new Set([
+      "default", "pointer", "text", "move", "grab", "grabbing", "crosshair",
+      "wait", "progress", "not-allowed", "no-drop", "help", "zoom-in", "zoom-out",
+      "col-resize", "row-resize", "n-resize", "s-resize", "e-resize", "w-resize",
+      "ne-resize", "nw-resize", "se-resize", "sw-resize", "ew-resize", "ns-resize",
+      "nesw-resize", "nwse-resize", "all-scroll", "cell", "copy", "alias",
+      "context-menu", "vertical-text", "none"
+    ]);
+
     let targetHostId = null;
     let hostApproved = false;
     let isConnecting = false;
     let clientMicEnabled = true;
+    let currentHostCursor = "default";
     let hostState = { mic: true, screen: true, control: true };
 
     let pendingMove = null;
@@ -81,7 +92,7 @@
         control: state.control !== false
       };
       overlayEl.style.display = hostState.screen ? "none" : "flex";
-      video.style.cursor = hostState.control ? "crosshair" : "default";
+      video.style.cursor = hostState.control ? currentHostCursor : "default";
       if (!hostApproved) return;
 
       const parts = [
@@ -92,11 +103,9 @@
       setStatus("Live (" + parts.join(", ") + ")");
     }
 
-    function send(payload, useFast = false) {
-      if (!hostApproved || !hostState.control) return;
-      const target = (useFast && fastConn && fastConn.open) ? fastConn : dataConn;
-      if (target && target.open) {
-        try { target.send(payload); } catch {}
+    function send(payload) {
+      if (dataConn && dataConn.open && hostApproved && hostState.control) {
+        try { dataConn.send(payload); } catch {}
       }
     }
 
@@ -134,6 +143,8 @@
       isConnecting = false;
       hostApproved = false;
       targetHostId = null;
+      currentHostCursor = "default";
+      video.style.cursor = "default";
 
       if (moveRafId !== null) {
         cancelAnimationFrame(moveRafId);
@@ -145,7 +156,6 @@
       const oldPending = pendingIncomingCall;
       const oldCall = currentCall;
       const oldConn = dataConn;
-      const oldFast = fastConn;
       const oldMic = micStream;
       const oldSilent = silentStream;
       const oldSilentCtx = silentAudioCtx;
@@ -153,14 +163,12 @@
       pendingIncomingCall = null;
       currentCall = null;
       dataConn = null;
-      fastConn = null;
       micStream = null;
       silentStream = null;
       silentAudioCtx = null;
 
       try { oldPending?.close(); } catch {}
       try { oldCall?.close(); } catch {}
-      try { oldFast?.close(); } catch {}
       try { oldConn?.close(); } catch {}
       stopTracks(oldMic);
       stopTracks(oldSilent);
@@ -196,16 +204,6 @@
       applyHostState(hostState);
     }
 
-    function minimizePlayoutDelay(pc) {
-      if (!pc) return;
-      for (const receiver of pc.getReceivers()) {
-        try {
-          if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = 0;
-          if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 0;
-        } catch {}
-      }
-    }
-
     function acceptIncomingCall(call) {
       const prevCall = currentCall;
       currentCall = call;
@@ -214,12 +212,9 @@
       }
 
       call.answer(getOrCreateAnswerStream());
-      minimizePlayoutDelay(call.peerConnection);
-      call.peerConnection?.addEventListener("track", () => minimizePlayoutDelay(call.peerConnection));
 
       call.on("stream", (hostStream) => {
         if (call !== currentCall) return;
-        minimizePlayoutDelay(call.peerConnection);
         playIncomingStream(hostStream);
       });
 
@@ -313,10 +308,11 @@
     connectBtn.addEventListener("click", async () => {
       if (!peer || isConnecting || dataConn) return;
 
+      const clientName = clientNameInput.value.trim();
       const hostId = hostIdInput.value.trim();
       const pin = pinInput.value.trim();
-      if (!hostId || !/^\d{6}$/.test(pin)) {
-        setStatus("Enter a valid Host ID and 6-digit PIN.");
+      if (!clientName || !hostId || !/^\d{6}$/.test(pin)) {
+        setStatus("Enter your name, Host ID, and 6-digit PIN.");
         return;
       }
 
@@ -337,14 +333,14 @@
       }
 
       setStatus("Connecting to host...");
-      const conn = peer.connect(hostId, { reliable: true });
+      const conn = peer.connect(hostId);
       dataConn = conn;
 
       conn.on("open", () => {
         if (conn !== dataConn) return;
         isConnecting = false;
         setStatus("Authenticating & waiting for host approval...");
-        conn.send({ type: "AUTH", pin });
+        conn.send({ type: "AUTH", pin, name: clientName });
       });
 
       conn.on("data", (msg) => {
@@ -352,12 +348,6 @@
         if (msg?.type === "APPROVED") {
           hostApproved = true;
           applyHostState(msg);
-          if (!fastConn) {
-            const fc = peer.connect(hostId, { reliable: false, label: "fast-input" });
-            fastConn = fc;
-            fc.on("close", () => { if (fastConn === fc) fastConn = null; });
-            fc.on("error", () => { if (fastConn === fc) fastConn = null; });
-          }
           if (pendingIncomingCall) {
             const queued = pendingIncomingCall;
             pendingIncomingCall = null;
@@ -367,6 +357,11 @@
           }
         } else if (msg?.type === "MEDIA_STATE") {
           applyHostState(msg);
+        } else if (msg?.type === "CURSOR") {
+          if (typeof msg.cursor === "string" && SAFE_CURSORS.has(msg.cursor)) {
+            currentHostCursor = msg.cursor;
+            video.style.cursor = hostState.control ? currentHostCursor : "default";
+          }
         } else if (msg?.type === "REJECTED") {
           cleanupSession("Rejected: " + (msg.reason || "denied"));
         }
@@ -453,7 +448,7 @@
         moveRafId = requestAnimationFrame(() => {
           moveRafId = null;
           if (!pendingMove) return;
-          send({ kind: "mouse", eventType: "mouseMoved", nx: pendingMove.nx, ny: pendingMove.ny }, true);
+          send({ kind: "mouse", eventType: "mouseMoved", nx: pendingMove.nx, ny: pendingMove.ny });
           pendingMove = null;
         });
       }

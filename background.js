@@ -1,12 +1,10 @@
 const VALID_MOUSE_EVENTS = new Set(["mousePressed", "mouseReleased", "mouseMoved", "mouseWheel"]);
 const VALID_MOUSE_BUTTONS = new Set(["left", "middle", "right"]);
 const VALID_KEY_EVENTS = new Set(["keyDown", "keyUp", "char"]);
-const VIEWPORT_CACHE_TTL_MS = 5000;
+const VIEWPORT_CACHE_TTL_MS = 1000;
 
-/** Maps attached tabId -> { width, height, updatedAt, refreshing }. */
+/** Maps attached tabId -> { width, height, updatedAt }. */
 const attachedTabs = new Map();
-/** Maps tabId -> { tail: Promise<void>, pendingMove: object | null }. */
-const inputQueues = new Map();
 /** Maps tabId with injected overlay -> { open: boolean, bounds: {left,top,right,bottom}|null }. */
 const uiTabs = new Map();
 
@@ -101,6 +99,33 @@ chrome.action.onClicked.addListener(async (tab) => {
 
   try {
     await ensureOffscreen();
+
+    // Allow only one host at a time: if another tab is already hosting, focus it instead
+    if ((latestState?.sessionActive || latestState?.isStarting) && latestState.sharedTabId != null && latestState.sharedTabId !== tab.id) {
+      const hostTabId = latestState.sharedTabId;
+      try {
+        const hostTab = await chrome.tabs.get(hostTabId);
+        await chrome.windows.update(hostTab.windowId, { focused: true }).catch(() => {});
+        await chrome.tabs.update(hostTabId, { active: true });
+        await injectAndSyncTab(hostTabId, true);
+        chrome.action.setBadgeText({ text: "1 HOST" });
+        chrome.action.setBadgeBackgroundColor({ color: "#2563eb" });
+        setTimeout(() => chrome.action.setBadgeText({ text: "" }), 2000);
+        return;
+      } catch {
+        // Active host tab no longer exists; stop stale session before proceeding
+        await handleUiStopSession().catch(() => {});
+      }
+    }
+
+    // Remove idle widget from any other tab so only one host UI exists at a time
+    for (const otherTabId of [...uiTabs.keys()]) {
+      if (otherTabId !== tab.id) {
+        uiTabs.delete(otherTabId);
+        chrome.tabs.sendMessage(otherTabId, { type: "HUD_REMOVE" }).catch(() => {});
+      }
+    }
+
     const existing = uiTabs.get(tab.id);
     const nextOpen = existing ? !existing.open : true;
     await injectAndSyncTab(tab.id, nextOpen);
@@ -110,7 +135,6 @@ chrome.action.onClicked.addListener(async (tab) => {
 chrome.debugger.onDetach.addListener(async (source, reason) => {
   if (source.tabId == null) return;
   attachedTabs.delete(source.tabId);
-  inputQueues.delete(source.tabId);
   if (latestState?.sessionActive && latestState.sharedTabId === source.tabId) {
     try {
       await chrome.runtime.sendMessage({
@@ -123,15 +147,8 @@ chrome.debugger.onDetach.addListener(async (source, reason) => {
   }
 });
 
-chrome.debugger.onEvent.addListener((source, method) => {
-  if (source.tabId != null && method === "Page.frameResized") {
-    refreshViewportInBackground(source.tabId);
-  }
-});
-
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status !== "complete") return;
-  if (attachedTabs.has(tabId)) refreshViewportInBackground(tabId);
   const shouldKeepHud = uiTabs.has(tabId) || (latestState?.sessionActive && latestState.sharedTabId === tabId);
   if (!shouldKeepHud) return;
   injectAndSyncTab(tabId).catch(() => {});
@@ -139,7 +156,6 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   attachedTabs.delete(tabId);
-  inputQueues.delete(tabId);
   uiTabs.delete(tabId);
   if (latestState?.sessionActive && latestState.sharedTabId === tabId) {
     try {
@@ -159,8 +175,13 @@ async function isTabAttached(tabId) {
   return targets.some((t) => t.tabId === tabId && t.attached);
 }
 
-async function fetchViewportSize(tabId) {
+async function getViewportSize(tabId, forceRefresh = false) {
   const cached = attachedTabs.get(tabId);
+  const now = Date.now();
+  if (cached && !forceRefresh && now - cached.updatedAt < VIEWPORT_CACHE_TTL_MS) {
+    return cached;
+  }
+
   let width = cached?.width || 1280;
   let height = cached?.height || 720;
 
@@ -184,19 +205,9 @@ async function fetchViewportSize(tabId) {
     } catch {}
   }
 
-  const next = { width, height, updatedAt: Date.now(), refreshing: false };
+  const next = { width, height, updatedAt: now };
   attachedTabs.set(tabId, next);
   return next;
-}
-
-function refreshViewportInBackground(tabId) {
-  const cached = attachedTabs.get(tabId);
-  if (cached?.refreshing) return;
-  if (cached) cached.refreshing = true;
-  fetchViewportSize(tabId).catch(() => {
-    const entry = attachedTabs.get(tabId);
-    if (entry) entry.refreshing = false;
-  });
 }
 
 async function attachDebugger(tabId) {
@@ -215,14 +226,12 @@ async function attachDebugger(tabId) {
   }
 
   await chrome.debugger.attach({ tabId }, "1.3");
-  await chrome.debugger.sendCommand({ tabId }, "Page.enable").catch(() => {});
-  await fetchViewportSize(tabId);
+  await getViewportSize(tabId, true);
 }
 
 async function detachDebugger(tabId) {
   if (!Number.isInteger(tabId)) return;
   attachedTabs.delete(tabId);
-  inputQueues.delete(tabId);
   try {
     await chrome.debugger.detach({ tabId });
   } catch {}
@@ -234,22 +243,15 @@ function isInsideHud(tabId, x, y) {
   return x >= b.left && x <= b.right && y >= b.top && y <= b.bottom;
 }
 
-async function dispatchInputEventNow(tabId, payload) {
+async function dispatchInputEvent(tabId, payload) {
   if (!Number.isInteger(tabId) || !payload || typeof payload !== "object") return;
-
-  let viewport = attachedTabs.get(tabId);
-  if (!viewport) {
-    if (!(await isTabAttached(tabId))) return;
-    viewport = await fetchViewportSize(tabId);
-  } else if (Date.now() - viewport.updatedAt > VIEWPORT_CACHE_TTL_MS) {
-    // Non-blocking refresh keeps clicks/moves instant without waiting for Runtime.evaluate
-    refreshViewportInBackground(tabId);
-  }
+  if (!(await isTabAttached(tabId))) return;
 
   if (payload.kind === "mouse") {
     if (!VALID_MOUSE_EVENTS.has(payload.eventType)) return;
     if (!Number.isFinite(payload.nx) || !Number.isFinite(payload.ny)) return;
 
+    const viewport = await getViewportSize(tabId);
     const nx = Math.min(1, Math.max(0, payload.nx));
     const ny = Math.min(1, Math.max(0, payload.ny));
     const x = Math.min(viewport.width - 1, Math.max(0, Math.round(nx * viewport.width)));
@@ -310,36 +312,12 @@ async function dispatchInputEventNow(tabId, payload) {
   }
 }
 
-function enqueueInputEvent(tabId, payload) {
-  if (!Number.isInteger(tabId) || !payload || typeof payload !== "object") return;
-  let queue = inputQueues.get(tabId);
-  if (!queue) {
-    queue = { tail: Promise.resolve(), pendingMove: null };
-    inputQueues.set(tabId, queue);
-  }
-
-  if (payload.kind === "mouse" && payload.eventType === "mouseMoved") {
-    const alreadyQueued = queue.pendingMove !== null;
-    queue.pendingMove = payload;
-    if (alreadyQueued) return;
-    queue.tail = queue.tail.then(async () => {
-      const move = queue.pendingMove;
-      queue.pendingMove = null;
-      if (move) await dispatchInputEventNow(tabId, move).catch(() => {});
-    });
-    return;
-  }
-
-  queue.tail = queue.tail.then(async () => {
-    const move = queue.pendingMove;
-    queue.pendingMove = null;
-    if (move) await dispatchInputEventNow(tabId, move).catch(() => {});
-    await dispatchInputEventNow(tabId, payload).catch(() => {});
-  });
-}
-
 async function handleUiStartSession(tabId, { mic, screen, control }) {
   await ensureOffscreen();
+  if (latestState?.sessionActive || latestState?.isStarting) {
+    return { ok: false, error: "Only one host session is allowed at a time." };
+  }
+
   let streamId = null;
 
   if (screen) {
@@ -431,7 +409,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg?.type === "INPUT_EVENT") {
-    enqueueInputEvent(msg.tabId, msg.payload);
+    dispatchInputEvent(msg.tabId, msg.payload).catch(() => {});
     return false;
   }
 
@@ -448,6 +426,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "HUD_BOUNDS") {
     const entry = uiTabs.get(tabId);
     if (entry) entry.bounds = msg.bounds || null;
+    if (attachedTabs.has(tabId) && Number.isFinite(msg.viewport?.width) && msg.viewport.width > 0 && Number.isFinite(msg.viewport?.height) && msg.viewport.height > 0) {
+      attachedTabs.set(tabId, {
+        width: msg.viewport.width,
+        height: msg.viewport.height,
+        updatedAt: Date.now()
+      });
+    }
     return false;
   }
 
@@ -468,6 +453,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .then(() => sendResponse({ state: latestState, open: uiTabs.get(tabId)?.open ?? true }))
       .catch(() => sendResponse({ state: latestState, open: true }));
     return true;
+  }
+
+  if (msg?.type === "HOST_CURSOR" && latestState?.sessionActive && tabId === latestState.sharedTabId) {
+    chrome.runtime.sendMessage({
+      target: "offscreen",
+      type: "OFFSCREEN_HOST_CURSOR",
+      cursor: msg.cursor
+    }).catch(() => {});
+    return false;
   }
 
   if (msg?.type === "UI_START_SESSION") {
@@ -517,6 +511,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "UI_DECLINE_VIEWER") {
     ensureOffscreen()
       .then(() => chrome.runtime.sendMessage({ target: "offscreen", type: "OFFSCREEN_DECLINE_VIEWER" }))
+      .then(sendResponse)
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (msg?.type === "UI_DISCONNECT_VIEWER") {
+    ensureOffscreen()
+      .then(() => chrome.runtime.sendMessage({ target: "offscreen", type: "OFFSCREEN_DISCONNECT_VIEWER" }))
       .then(sendResponse)
       .catch(() => sendResponse({ ok: false }));
     return true;
