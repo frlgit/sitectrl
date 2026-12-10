@@ -15,13 +15,14 @@ let failedPinAttempts = 0;
 let sessionActive = false;
 let isStarting = false;
 let sharedTabId = null;
+let hostViewport = null;
 let statusMessage = "Click Start Session to generate Host ID & PIN.";
 let statusIsError = false;
 let needsMicPermission = false;
 
-let micEnabled = true;
-let screenEnabled = true;
-let controlEnabled = true;
+let micEnabled = false;
+let screenEnabled = false;
+let controlEnabled = false;
 
 let currentCall = null;
 let dataConn = null;
@@ -158,6 +159,10 @@ async function stopSession(message = "Session stopped.", isError = false) {
   isStarting = false;
   sessionActive = false;
   sharedTabId = null;
+  hostViewport = null;
+  micEnabled = false;
+  screenEnabled = false;
+  controlEnabled = false;
   teardownViewer();
 
   const oldPeer = peer;
@@ -262,11 +267,37 @@ async function rebuildCombinedStream() {
   combinedStream = new MediaStream([...videoTracks, ...dest.stream.getAudioTracks()]);
 }
 
-async function captureTabStream(streamId) {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    video: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: streamId } },
-    audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: streamId } }
-  });
+async function captureTabStream(streamId, viewport = null) {
+  let stream = null;
+  if (viewport?.width > 0 && viewport?.height > 0) {
+    const scale = Math.min(1, 1920 / viewport.width, 1080 / viewport.height);
+    const w = Math.max(320, Math.round(viewport.width * scale) & ~1);
+    const h = Math.max(240, Math.round(viewport.height * scale) & ~1);
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          mandatory: {
+            chromeMediaSource: "tab",
+            chromeMediaSourceId: streamId,
+            minWidth: w,
+            maxWidth: w,
+            minHeight: h,
+            maxHeight: h
+          }
+        },
+        audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: streamId } }
+      });
+    } catch {
+      stream = null;
+    }
+  }
+
+  if (!stream) {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: streamId } },
+      audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: streamId } }
+    });
+  }
 
   const [videoTrack] = stream.getVideoTracks();
   if (videoTrack) {
@@ -299,27 +330,6 @@ async function tryCaptureMic() {
   }
 }
 
-function tuneCallSenders(call) {
-  const pc = call?.peerConnection;
-  if (!pc) return;
-  for (const sender of pc.getSenders()) {
-    if (!sender.track) continue;
-    try {
-      const params = sender.getParameters();
-      if (!params.encodings || params.encodings.length === 0) {
-        params.encodings = [{}];
-      }
-      if (sender.track.kind === "video") {
-        params.degradationPreference = "maintain-framerate";
-        params.encodings[0].maxBitrate = 2_500_000;
-      } else if (sender.track.kind === "audio") {
-        params.encodings[0].maxBitrate = 64_000;
-      }
-      sender.setParameters(params).catch(() => {});
-    } catch {}
-  }
-}
-
 function startMediaCallToViewer() {
   const prevCall = currentCall;
   currentCall = null;
@@ -331,11 +341,9 @@ function startMediaCallToViewer() {
 
   const call = peer.call(verifiedCallerId, combinedStream);
   currentCall = call;
-  tuneCallSenders(call);
 
   call.on("stream", (viewerStream) => {
     if (call !== currentCall) return;
-    tuneCallSenders(call);
     remoteAudio.srcObject = viewerStream;
     remoteAudio.muted = false;
     remoteAudio.play().catch(() => {});
@@ -504,7 +512,7 @@ function createPeerSession() {
   });
 }
 
-async function handleStartSession({ tabId, streamId, mic, screen, control }) {
+async function handleStartSession({ tabId, streamId, mic, screen, control, viewport }) {
   if (sessionActive || isStarting) {
     return { ok: false, error: "Only one host session is allowed at a time." };
   }
@@ -514,6 +522,7 @@ async function handleStartSession({ tabId, streamId, mic, screen, control }) {
   screenEnabled = !!screen;
   controlEnabled = !!control;
   sharedTabId = tabId;
+  hostViewport = viewport || null;
   sessionPin = generateSessionPin();
   failedPinAttempts = 0;
   setStatus("Generating Host ID & starting session...");
@@ -545,7 +554,7 @@ async function handleStartSession({ tabId, streamId, mic, screen, control }) {
 
   if (screenEnabled && streamId) {
     try {
-      displayStream = await captureTabStream(streamId);
+      displayStream = await captureTabStream(streamId, hostViewport);
     } catch (err) {
       await stopSession("Tab capture failed: " + (err?.message || "error"), true);
       return { ok: false, error: statusMessage };
@@ -617,7 +626,7 @@ async function handleSetScreen({ enabled, streamId }) {
       return { ok: false };
     }
     try {
-      displayStream = await captureTabStream(streamId);
+      displayStream = await captureTabStream(streamId, hostViewport);
       await rebuildCombinedStream();
       if (verifiedCallerId) startMediaCallToViewer();
     } catch (err) {
@@ -683,6 +692,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return false;
   }
 
+  if (msg.type === "OFFSCREEN_HOST_VIEWPORT") {
+    if (Number.isFinite(msg.viewport?.width) && msg.viewport.width > 0 && Number.isFinite(msg.viewport?.height) && msg.viewport.height > 0) {
+      hostViewport = { width: msg.viewport.width, height: msg.viewport.height };
+      if (sessionActive && dataConn?.open) {
+        sendJson(dataConn, { type: "HOST_VIEWPORT", width: hostViewport.width, height: hostViewport.height });
+      }
+    }
+    return false;
+  }
+
   if (msg.type === "OFFSCREEN_APPROVE_VIEWER") {
     if (!pendingApproval) {
       sendResponse({ ok: false });
@@ -701,7 +720,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       type: "APPROVED",
       mic: micEnabled,
       screen: screenEnabled,
-      control: controlEnabled
+      control: controlEnabled,
+      viewport: hostViewport
     });
     startMediaCallToViewer();
     sendResponse({ ok: true });

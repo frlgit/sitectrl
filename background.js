@@ -277,6 +277,14 @@ async function dispatchInputEvent(tabId, payload) {
       params.deltaY = Number.isFinite(payload.deltaY) ? Math.max(-2000, Math.min(2000, payload.deltaY)) : 0;
     }
 
+    chrome.tabs.sendMessage(tabId, {
+      type: "REMOTE_CURSOR",
+      x,
+      y,
+      name: latestState?.connectedClient?.name || "Viewer",
+      pressed: payload.eventType === "mousePressed" ? true : payload.eventType === "mouseReleased" ? false : undefined
+    }).catch(() => {});
+
     await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", params);
     return;
   }
@@ -335,6 +343,16 @@ async function handleUiStartSession(tabId, { mic, screen, control }) {
     await attachDebugger(tabId);
   }
 
+  let viewport = attachedTabs.get(tabId) || uiTabs.get(tabId)?.viewport || null;
+  if (!viewport) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab?.width > 0 && tab?.height > 0) {
+        viewport = { width: tab.width, height: tab.height };
+      }
+    } catch {}
+  }
+
   const res = await chrome.runtime.sendMessage({
     target: "offscreen",
     type: "OFFSCREEN_START_SESSION",
@@ -342,7 +360,8 @@ async function handleUiStartSession(tabId, { mic, screen, control }) {
     streamId,
     mic,
     screen,
-    control
+    control,
+    viewport: viewport ? { width: viewport.width, height: viewport.height } : null
   });
 
   if (!res?.ok && control) {
@@ -426,12 +445,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "HUD_BOUNDS") {
     const entry = uiTabs.get(tabId);
     if (entry) entry.bounds = msg.bounds || null;
-    if (attachedTabs.has(tabId) && Number.isFinite(msg.viewport?.width) && msg.viewport.width > 0 && Number.isFinite(msg.viewport?.height) && msg.viewport.height > 0) {
-      attachedTabs.set(tabId, {
-        width: msg.viewport.width,
-        height: msg.viewport.height,
-        updatedAt: Date.now()
-      });
+    if (Number.isFinite(msg.viewport?.width) && msg.viewport.width > 0 && Number.isFinite(msg.viewport?.height) && msg.viewport.height > 0) {
+      const vp = { width: msg.viewport.width, height: msg.viewport.height };
+      if (entry) entry.viewport = vp;
+      if (attachedTabs.has(tabId)) {
+        attachedTabs.set(tabId, { width: vp.width, height: vp.height, updatedAt: Date.now() });
+      }
+      if (latestState?.sessionActive && tabId === latestState.sharedTabId) {
+        chrome.runtime.sendMessage({
+          target: "offscreen",
+          type: "OFFSCREEN_HOST_VIEWPORT",
+          viewport: vp
+        }).catch(() => {});
+      }
     }
     return false;
   }

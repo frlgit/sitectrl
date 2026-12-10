@@ -24,9 +24,10 @@
     <input id="pin" placeholder="6-digit PIN" size="10" maxlength="6" inputmode="numeric" />
     <button id="connect-btn" disabled>Connect</button>
     <button id="disconnect-btn" disabled>Disconnect</button>
-    <button id="mic-btn" type="button" class="mic-on">My Mic: On</button>
+    <button id="mic-btn" type="button" class="mic-off">My Mic: Off</button>
     <button id="unmute-btn" type="button">Unmute Host Audio</button>
     <span id="status">Initializing...</span>
+    <span id="dims" style="margin-left:auto;color:#9ca3af;font-size:12px;"></span>
   </div>
 
   <div id="stage">
@@ -34,11 +35,12 @@
     <div id="overlay">Screen sharing is paused by host</div>
   </div>
 
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="peerjs.min.js"></script>
   <script>
     const video = document.getElementById("screen");
     const overlayEl = document.getElementById("overlay");
     const statusEl = document.getElementById("status");
+    const dimsEl = document.getElementById("dims");
     const connectBtn = document.getElementById("connect-btn");
     const disconnectBtn = document.getElementById("disconnect-btn");
     const micBtn = document.getElementById("mic-btn");
@@ -67,8 +69,9 @@
     let targetHostId = null;
     let hostApproved = false;
     let isConnecting = false;
-    let clientMicEnabled = true;
+    let clientMicEnabled = false;
     let currentHostCursor = "default";
+    let hostViewport = null;
     let hostState = { mic: true, screen: true, control: true };
 
     let pendingMove = null;
@@ -83,6 +86,14 @@
       micBtn.textContent = `My Mic: ${clientMicEnabled ? "On" : "Off"}`;
       micBtn.classList.toggle("mic-on", clientMicEnabled);
       micBtn.classList.toggle("mic-off", !clientMicEnabled);
+    }
+
+    function updateDimsLabel() {
+      const vw = video.videoWidth || 0;
+      const vh = video.videoHeight || 0;
+      const hw = hostViewport?.width || 0;
+      const hh = hostViewport?.height || 0;
+      dimsEl.textContent = vw && hw ? `Video ${vw}x${vh} · Host ${hw}x${hh}` : vw ? `Video ${vw}x${vh}` : "";
     }
 
     function applyHostState(state) {
@@ -144,6 +155,7 @@
       hostApproved = false;
       targetHostId = null;
       currentHostCursor = "default";
+      hostViewport = null;
       video.style.cursor = "default";
 
       if (moveRafId !== null) {
@@ -180,6 +192,7 @@
       video.muted = false;
       unmuteBtn.style.display = "none";
       overlayEl.style.display = "none";
+      dimsEl.textContent = "";
       connectBtn.disabled = !peer || peer.disconnected || peer.destroyed;
       disconnectBtn.disabled = true;
       if (statusMsg) setStatus(statusMsg);
@@ -202,6 +215,7 @@
 
       video.focus();
       applyHostState(hostState);
+      updateDimsLabel();
     }
 
     function acceptIncomingCall(call) {
@@ -347,7 +361,11 @@
         if (conn !== dataConn) return;
         if (msg?.type === "APPROVED") {
           hostApproved = true;
+          if (Number.isFinite(msg.viewport?.width) && msg.viewport.width > 0 && Number.isFinite(msg.viewport?.height) && msg.viewport.height > 0) {
+            hostViewport = { width: msg.viewport.width, height: msg.viewport.height };
+          }
           applyHostState(msg);
+          updateDimsLabel();
           if (pendingIncomingCall) {
             const queued = pendingIncomingCall;
             pendingIncomingCall = null;
@@ -357,6 +375,11 @@
           }
         } else if (msg?.type === "MEDIA_STATE") {
           applyHostState(msg);
+        } else if (msg?.type === "HOST_VIEWPORT") {
+          if (Number.isFinite(msg.width) && msg.width > 0 && Number.isFinite(msg.height) && msg.height > 0) {
+            hostViewport = { width: msg.width, height: msg.height };
+            updateDimsLabel();
+          }
         } else if (msg?.type === "CURSOR") {
           if (typeof msg.cursor === "string" && SAFE_CURSORS.has(msg.cursor)) {
             currentHostCursor = msg.cursor;
@@ -404,6 +427,22 @@
 
       let nx = (e.clientX - rect.left - offsetX) / renderW;
       let ny = (e.clientY - rect.top - offsetY) / renderH;
+
+      // Remove any black pillarbox/letterbox bars baked into tabCapture's fixed-aspect video frame
+      if (hostViewport && hostViewport.width > 0 && hostViewport.height > 0) {
+        const hostRatio = hostViewport.width / hostViewport.height;
+        if (Math.abs(videoRatio - hostRatio) > 0.01) {
+          if (videoRatio > hostRatio) {
+            const subW = hostRatio / videoRatio;
+            const subX = (1 - subW) / 2;
+            nx = (nx - subX) / subW;
+          } else {
+            const subH = videoRatio / hostRatio;
+            const subY = (1 - subH) / 2;
+            ny = (ny - subY) / subH;
+          }
+        }
+      }
 
       if (!clampToBounds) {
         if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return null;
@@ -506,6 +545,8 @@
         modifiers: getModifiers(e)
       });
     });
+
+    video.addEventListener("resize", updateDimsLabel);
 
     updateMicButton();
 

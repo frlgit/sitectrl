@@ -8,6 +8,54 @@
   hostEl.id = "__sitectrl_hud_root__";
   hostEl.style.cssText = "position:fixed;bottom:16px;right:16px;z-index:2147483647;margin:0;padding:0;border:0;background:transparent;";
 
+  // Separate pointer-events:none layer so the remote cursor never affects HUD_BOUNDS or host clicks
+  const cursorHostEl = document.createElement("div");
+  cursorHostEl.id = "__sitectrl_remote_cursor__";
+  cursorHostEl.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483646;margin:0;padding:0;border:0;background:transparent;overflow:hidden;";
+  const cursorShadow = cursorHostEl.attachShadow({ mode: "closed" });
+  cursorShadow.innerHTML = `
+    <style>
+      :host { all: initial; }
+      .rc {
+        position: fixed;
+        top: 0;
+        left: 0;
+        display: none;
+        align-items: flex-start;
+        pointer-events: none;
+        will-change: transform;
+      }
+      .rc.show { display: flex; }
+      .rc.pressed svg { transform: scale(0.88); }
+      .rc svg {
+        filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.45));
+        transition: transform 0.08s ease;
+      }
+      .rc-tag {
+        margin-left: 4px;
+        margin-top: 14px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: #2563eb;
+        color: #fff;
+        font-family: system-ui, -apple-system, sans-serif;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1.3;
+        white-space: nowrap;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+      }
+    </style>
+    <div class="rc" id="rc">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="#2563eb" stroke="#ffffff" stroke-width="2" stroke-linejoin="round">
+        <path d="M4 2l16 10-7 2-4 7z"></path>
+      </svg>
+      <span class="rc-tag" id="rc-name">Viewer</span>
+    </div>
+  `;
+  const rcEl = cursorShadow.getElementById("rc");
+  const rcNameEl = cursorShadow.getElementById("rc-name");
+
   const shadow = hostEl.attachShadow({ mode: "closed" });
   shadow.innerHTML = `
     <style>
@@ -280,9 +328,9 @@
           </div>
 
           <div class="checks">
-            <label class="chk"><input type="checkbox" id="chk-mic" checked /> Mic (Host Voice)</label>
-            <label class="chk"><input type="checkbox" id="chk-screen" checked /> Screen Share</label>
-            <label class="chk"><input type="checkbox" id="chk-control" checked /> Screen Control</label>
+            <label class="chk"><input type="checkbox" id="chk-mic" /> Mic (Host Voice)</label>
+            <label class="chk"><input type="checkbox" id="chk-screen" /> Screen Share</label>
+            <label class="chk"><input type="checkbox" id="chk-control" /> Screen Control</label>
           </div>
 
           <div class="actions">
@@ -439,6 +487,7 @@
 
     if (!state.sessionActive || !state.viewerConnected || !state.control) {
       lastReportedCursor = "default";
+      rcEl.classList.remove("show", "pressed");
     }
 
     requestAnimationFrame(reportBounds);
@@ -560,7 +609,7 @@
   }
 
   function resolveCursorForElement(el) {
-    if (!(el instanceof Element) || el === hostEl) return "default";
+    if (!(el instanceof Element) || el === hostEl || el === cursorHostEl) return "default";
     const raw = getComputedStyle(el).cursor;
     if (raw && raw !== "auto") {
       // Handle comma-separated fallbacks like `url(...), pointer` by checking the trailing keyword
@@ -611,6 +660,7 @@
     resizeObserver.disconnect();
     chrome.runtime.onMessage.removeListener(onMessage);
     hostEl.remove();
+    cursorHostEl.remove();
     delete window.__sitectrlHud;
     chrome.runtime.sendMessage({ type: "HUD_BOUNDS", bounds: null }).catch(() => {});
   }
@@ -619,6 +669,16 @@
     if (msg?.type === "HUD_SYNC") {
       if (typeof msg.open === "boolean") setCardOpen(msg.open, false);
       renderState(msg.state);
+    } else if (msg?.type === "REMOTE_CURSOR") {
+      if (Number.isFinite(msg.x) && Number.isFinite(msg.y)) {
+        rcEl.style.transform = `translate3d(${msg.x}px, ${msg.y}px, 0)`;
+        if (typeof msg.name === "string" && msg.name) {
+          rcNameEl.textContent = msg.name;
+        }
+        if (msg.pressed === true) rcEl.classList.add("pressed");
+        else if (msg.pressed === false) rcEl.classList.remove("pressed");
+        rcEl.classList.add("show");
+      }
     } else if (msg?.type === "HUD_REMOVE") {
       cleanup();
     }
@@ -636,7 +696,9 @@
 
   chrome.runtime.onMessage.addListener(onMessage);
 
-  (document.body || document.documentElement).appendChild(hostEl);
+  const mountRoot = document.body || document.documentElement;
+  mountRoot.appendChild(cursorHostEl);
+  mountRoot.appendChild(hostEl);
   window.__sitectrlHud = { refresh, cleanup };
   refresh();
   reportBounds();
