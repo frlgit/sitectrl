@@ -657,22 +657,30 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === "OFFSCREEN_START_SESSION") {
-    handleStartSession(msg).then(sendResponse);
+    handleStartSession(msg)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "Start failed" }));
     return true;
   }
 
   if (msg.type === "OFFSCREEN_STOP_SESSION") {
-    stopSession(msg.reason || "Session stopped.", !!msg.isError).then(() => sendResponse({ ok: true }));
+    stopSession(msg.reason || "Session stopped.", !!msg.isError)
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: false }));
     return true;
   }
 
   if (msg.type === "OFFSCREEN_SET_MIC") {
-    handleSetMic(msg).then(sendResponse);
+    handleSetMic(msg)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "Mic error" }));
     return true;
   }
 
   if (msg.type === "OFFSCREEN_SET_SCREEN") {
-    handleSetScreen(msg).then(sendResponse);
+    handleSetScreen(msg)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "Screen error" }));
     return true;
   }
 
@@ -689,6 +697,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (sessionActive && dataConn?.open && typeof msg.cursor === "string") {
       sendJson(dataConn, { type: "CURSOR", cursor: msg.cursor });
     }
+    sendResponse({ ok: true });
     return false;
   }
 
@@ -699,6 +708,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendJson(dataConn, { type: "HOST_VIEWPORT", width: hostViewport.width, height: hostViewport.height });
       }
     }
+    sendResponse({ ok: true });
     return false;
   }
 

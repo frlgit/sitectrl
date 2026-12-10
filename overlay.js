@@ -392,6 +392,21 @@
   let pendingCursorTarget = null;
   let cursorRafId = null;
 
+  let isCleaningUp = false;
+
+  function sendBg(msg) {
+    if (!chrome.runtime?.id) {
+      if (!isCleaningUp) cleanup();
+      return Promise.resolve(null);
+    }
+    try {
+      return chrome.runtime.sendMessage(msg).catch(() => null);
+    } catch {
+      if (!isCleaningUp) cleanup();
+      return Promise.resolve(null);
+    }
+  }
+
   function clampWidgetPosition() {
     if (!hostEl.isConnected || !hostEl.style.left || hostEl.style.left === "auto") return;
     const rect = hostEl.getBoundingClientRect();
@@ -407,11 +422,11 @@
     if (!hostEl.isConnected) return;
     clampWidgetPosition();
     const r = wrapEl.getBoundingClientRect();
-    chrome.runtime.sendMessage({
+    sendBg({
       type: "HUD_BOUNDS",
       bounds: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
       viewport: { width: window.innerWidth, height: window.innerHeight }
-    }).catch(() => {});
+    });
   }
 
   function setCardOpen(open, notifyBackground = true) {
@@ -419,7 +434,7 @@
     cardEl.classList.toggle("hidden", !isOpen);
     launcherBtn.setAttribute("aria-expanded", String(isOpen));
     if (notifyBackground) {
-      chrome.runtime.sendMessage({ type: "UI_SET_OPEN", open: isOpen }).catch(() => {});
+      sendBg({ type: "UI_SET_OPEN", open: isOpen });
     }
     requestAnimationFrame(reportBounds);
   }
@@ -457,7 +472,7 @@
     }
     lastPendingViewer = state.pendingViewerId || null;
 
-    clientListEl.innerHTML = "";
+    clientListEl.replaceChildren();
     if (state.connectedClient) {
       clientListEl.className = "";
       const row = document.createElement("div");
@@ -470,7 +485,7 @@
       kick.className = "kick-btn";
       kick.textContent = "Disconnect";
       kick.addEventListener("click", () => {
-        chrome.runtime.sendMessage({ type: "UI_DISCONNECT_VIEWER" }).catch(() => {});
+        sendBg({ type: "UI_DISCONNECT_VIEWER" });
       });
       row.appendChild(label);
       row.appendChild(kick);
@@ -507,7 +522,7 @@
 
   minBtn.addEventListener("click", () => setCardOpen(false, true));
   closeBtn.addEventListener("click", () => {
-    chrome.runtime.sendMessage({ type: "UI_CLOSE_WIDGET" }).catch(() => {});
+    sendBg({ type: "UI_CLOSE_WIDGET" });
   });
 
   launcherBtn.addEventListener("click", () => {
@@ -520,12 +535,12 @@
 
   startBtn.addEventListener("click", async () => {
     startBtn.disabled = true;
-    const res = await chrome.runtime.sendMessage({
+    const res = await sendBg({
       type: "UI_START_SESSION",
       mic: chkMic.checked,
       screen: chkScreen.checked,
       control: chkControl.checked
-    }).catch(() => null);
+    });
     if (!res?.ok) {
       statusEl.textContent = res?.error || "Failed to start session.";
       statusEl.classList.add("error");
@@ -534,31 +549,31 @@
   });
 
   stopBtn.addEventListener("click", () => {
-    chrome.runtime.sendMessage({ type: "UI_STOP_SESSION" }).catch(() => {});
+    sendBg({ type: "UI_STOP_SESSION" });
   });
 
   chkMic.addEventListener("change", () => {
-    chrome.runtime.sendMessage({ type: "UI_TOGGLE_MIC", enabled: chkMic.checked }).catch(() => {});
+    sendBg({ type: "UI_TOGGLE_MIC", enabled: chkMic.checked });
   });
 
   chkScreen.addEventListener("change", () => {
-    chrome.runtime.sendMessage({ type: "UI_TOGGLE_SCREEN", enabled: chkScreen.checked }).catch(() => {});
+    sendBg({ type: "UI_TOGGLE_SCREEN", enabled: chkScreen.checked });
   });
 
   chkControl.addEventListener("change", () => {
-    chrome.runtime.sendMessage({ type: "UI_TOGGLE_CONTROL", enabled: chkControl.checked }).catch(() => {});
+    sendBg({ type: "UI_TOGGLE_CONTROL", enabled: chkControl.checked });
   });
 
   approveBtn.addEventListener("click", () => {
-    chrome.runtime.sendMessage({ type: "UI_APPROVE_VIEWER" }).catch(() => {});
+    sendBg({ type: "UI_APPROVE_VIEWER" });
   });
 
   declineBtn.addEventListener("click", () => {
-    chrome.runtime.sendMessage({ type: "UI_DECLINE_VIEWER" }).catch(() => {});
+    sendBg({ type: "UI_DECLINE_VIEWER" });
   });
 
   grantMicBtn.addEventListener("click", () => {
-    chrome.runtime.sendMessage({ type: "UI_OPEN_MIC_PERMISSION" }).catch(() => {});
+    sendBg({ type: "UI_OPEN_MIC_PERMISSION" });
   });
 
   // Dragging via card header or floating launcher icon
@@ -634,7 +649,7 @@
       const nextCursor = resolveCursorForElement(target);
       if (nextCursor === lastReportedCursor) return;
       lastReportedCursor = nextCursor;
-      chrome.runtime.sendMessage({ type: "HOST_CURSOR", cursor: nextCursor }).catch(() => {});
+      sendBg({ type: "HOST_CURSOR", cursor: nextCursor });
     });
   }
 
@@ -648,6 +663,8 @@
   resizeObserver.observe(wrapEl);
 
   function cleanup() {
+    if (isCleaningUp) return;
+    isCleaningUp = true;
     if (cursorRafId !== null) {
       cancelAnimationFrame(cursorRafId);
       cursorRafId = null;
@@ -658,11 +675,13 @@
     window.visualViewport?.removeEventListener("resize", reportBounds);
     document.removeEventListener("mousemove", onPageMouseMove, { capture: true });
     resizeObserver.disconnect();
-    chrome.runtime.onMessage.removeListener(onMessage);
+    try { chrome.runtime.onMessage.removeListener(onMessage); } catch {}
     hostEl.remove();
     cursorHostEl.remove();
     delete window.__sitectrlHud;
-    chrome.runtime.sendMessage({ type: "HUD_BOUNDS", bounds: null }).catch(() => {});
+    if (chrome.runtime?.id) {
+      sendBg({ type: "HUD_BOUNDS", bounds: null });
+    }
   }
 
   function onMessage(msg) {
@@ -685,13 +704,12 @@
   }
 
   function refresh() {
-    chrome.runtime.sendMessage({ type: "UI_GET_STATE" })
+    sendBg({ type: "UI_GET_STATE" })
       .then((res) => {
         if (!res) return;
         if (typeof res.open === "boolean") setCardOpen(res.open, false);
         renderState(res.state);
-      })
-      .catch(() => {});
+      });
   }
 
   chrome.runtime.onMessage.addListener(onMessage);

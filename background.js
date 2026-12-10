@@ -424,19 +424,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "OFFSCREEN_STATE") {
     latestState = msg.state;
     broadcastStateToUiTabs();
+    sendResponse({ ok: true });
     return false;
   }
 
   if (msg?.type === "INPUT_EVENT") {
     dispatchInputEvent(msg.tabId, msg.payload).catch(() => {});
+    sendResponse({ ok: true });
     return false;
   }
 
   if (msg?.type === "MIC_PERMISSION_GRANTED") {
     ensureOffscreen()
       .then(() => chrome.runtime.sendMessage({ target: "offscreen", type: "OFFSCREEN_SET_MIC", enabled: true }))
-      .catch(() => {});
-    return false;
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
   }
 
   const tabId = sender.tab?.id;
@@ -459,18 +462,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }).catch(() => {});
       }
     }
+    sendResponse({ ok: true });
     return false;
   }
 
   if (msg?.type === "UI_SET_OPEN") {
     const entry = uiTabs.get(tabId);
     if (entry) entry.open = !!msg.open;
+    sendResponse({ ok: true });
     return false;
   }
 
   if (msg?.type === "UI_CLOSE_WIDGET") {
     uiTabs.delete(tabId);
     chrome.tabs.sendMessage(tabId, { type: "HUD_REMOVE" }).catch(() => {});
+    sendResponse({ ok: true });
     return false;
   }
 
@@ -481,12 +487,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  if (msg?.type === "HOST_CURSOR" && latestState?.sessionActive && tabId === latestState.sharedTabId) {
-    chrome.runtime.sendMessage({
-      target: "offscreen",
-      type: "OFFSCREEN_HOST_CURSOR",
-      cursor: msg.cursor
-    }).catch(() => {});
+  if (msg?.type === "HOST_CURSOR") {
+    if (latestState?.sessionActive && tabId === latestState.sharedTabId) {
+      chrome.runtime.sendMessage({
+        target: "offscreen",
+        type: "OFFSCREEN_HOST_CURSOR",
+        cursor: msg.cursor
+      }).catch(() => {});
+    }
+    sendResponse({ ok: true });
     return false;
   }
 
@@ -557,6 +566,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       width: 380,
       height: 220
     }).catch(() => {});
+    sendResponse({ ok: true });
     return false;
   }
 
