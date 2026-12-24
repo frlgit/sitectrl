@@ -49,10 +49,21 @@
     const hostIdInput = document.getElementById("host-id");
     const pinInput = document.getElementById("pin");
 
+    const CONNECT_TIMEOUT_MS = 15000;
+    const ICE_SERVERS = [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" },
+      { urls: "stun:stun2.l.google.com:19302" },
+      { urls: "stun:stun.cloudflare.com:3478" }
+      // Add your own TURN credentials here if needed for symmetric NATs/firewalls:
+      // { urls: "turns:your-turn-host:443?transport=tcp", username: "...", credential: "..." }
+    ];
+
     let peer = null;
     let dataConn = null;
     let currentCall = null;
     let pendingIncomingCall = null;
+    let connectTimer = null;
     let micStream = null;
     let silentAudioCtx = null;
     let silentStream = null;
@@ -150,6 +161,16 @@
       return silentStream;
     }
 
+    function watchIceConnection(pc, isMatch, onFailed) {
+      if (!pc) return;
+      pc.addEventListener("iceconnectionstatechange", () => {
+        if (!isMatch()) return;
+        if (pc.iceConnectionState === "failed") {
+          onFailed();
+        }
+      });
+    }
+
     function cleanupSession(statusMsg) {
       isConnecting = false;
       hostApproved = false;
@@ -158,6 +179,10 @@
       hostViewport = null;
       video.style.cursor = "default";
 
+      if (connectTimer !== null) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
       if (moveRafId !== null) {
         cancelAnimationFrame(moveRafId);
         moveRafId = null;
@@ -226,6 +251,11 @@
       }
 
       call.answer(getOrCreateAnswerStream());
+      watchIceConnection(call.peerConnection, () => call === currentCall, () => {
+        currentCall = null;
+        video.srcObject = null;
+        setStatus("Media ICE failed — direct P2P blocked by NAT/firewall.");
+      });
 
       call.on("stream", (hostStream) => {
         if (call !== currentCall) return;
@@ -246,18 +276,30 @@
       });
     }
 
-    if (typeof Peer === "undefined") {
-      setStatus("Failed to load PeerJS library.");
-    } else {
-      peer = new Peer();
+    function initPeer() {
+      if (typeof Peer === "undefined") {
+        setStatus("Failed to load PeerJS library.");
+        return;
+      }
 
-      peer.on("open", () => {
+      const oldPeer = peer;
+      peer = null;
+      try { oldPeer?.destroy(); } catch {}
+
+      connectBtn.disabled = true;
+      setStatus("Connecting to signaling server...");
+
+      const p = new Peer({ config: { iceServers: ICE_SERVERS } });
+      peer = p;
+
+      p.on("open", () => {
+        if (peer !== p) return;
         if (!dataConn && !isConnecting) connectBtn.disabled = false;
         setStatus("Disconnected");
       });
 
-      peer.on("call", (call) => {
-        if (!dataConn || call.peer !== targetHostId) {
+      p.on("call", (call) => {
+        if (peer !== p || !dataConn || call.peer !== targetHostId) {
           try { call.close(); } catch {}
           return;
         }
@@ -271,14 +313,18 @@
         acceptIncomingCall(call);
       });
 
-      peer.on("error", (err) => {
+      p.on("error", (err) => {
+        if (peer !== p) return;
         cleanupSession("Peer error: " + (err?.message || err?.type || "unknown"));
       });
 
-      peer.on("disconnected", () => {
+      p.on("disconnected", () => {
+        if (peer !== p) return;
         cleanupSession("Signaling server disconnected.");
       });
     }
+
+    initPeer();
 
     micBtn.addEventListener("click", async () => {
       const next = !clientMicEnabled;
@@ -349,9 +395,22 @@
       setStatus("Connecting to host...");
       const conn = peer.connect(hostId);
       dataConn = conn;
+      watchIceConnection(conn.peerConnection, () => conn === dataConn, () => {
+        cleanupSession("ICE failed — direct P2P blocked by NAT/firewall.");
+      });
+
+      connectTimer = setTimeout(() => {
+        if (conn === dataConn && !conn.open) {
+          cleanupSession("Connection timed out (ICE failed — network may require a TURN relay).");
+        }
+      }, CONNECT_TIMEOUT_MS);
 
       conn.on("open", () => {
         if (conn !== dataConn) return;
+        if (connectTimer !== null) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
         isConnecting = false;
         setStatus("Authenticating & waiting for host approval...");
         conn.send({ type: "AUTH", pin, name: clientName });

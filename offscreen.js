@@ -1,6 +1,14 @@
 const MAX_PIN_ATTEMPTS = 5;
 const AUTH_TIMEOUT_MS = 10000;
 const PEER_OPEN_TIMEOUT_MS = 12000;
+const ICE_SERVERS = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun2.l.google.com:19302" },
+  { urls: "stun:stun.cloudflare.com:3478" }
+  // Public open-relay TURN credentials are no longer active; add your own TURN (e.g. Metered/coturn) here if needed:
+  // { urls: "turns:your-turn-host:443?transport=tcp", username: "...", credential: "..." }
+];
 const VALID_MOUSE_EVENTS = new Set(["mousePressed", "mouseReleased", "mouseMoved", "mouseWheel"]);
 const VALID_MOUSE_BUTTONS = new Set(["left", "middle", "right"]);
 const VALID_KEY_EVENTS = new Set(["keyDown", "keyUp", "char"]);
@@ -136,7 +144,7 @@ function stopStreamTracks(stream) {
   }
 }
 
-function teardownViewer(message) {
+function teardownViewer(message, isError = false) {
   const oldCall = currentCall;
   const oldConn = dataConn;
   const oldPending = pendingApproval?.conn;
@@ -151,7 +159,7 @@ function teardownViewer(message) {
   try { oldCall?.close(); } catch {}
   try { oldConn?.close(); } catch {}
 
-  if (message) setStatus(message);
+  if (message) setStatus(message, isError);
   else publishState();
 }
 
@@ -330,6 +338,16 @@ async function tryCaptureMic() {
   }
 }
 
+function watchIceConnection(pc, isMatch) {
+  if (!pc) return;
+  pc.addEventListener("iceconnectionstatechange", () => {
+    if (!isMatch()) return;
+    if (pc.iceConnectionState === "failed") {
+      teardownViewer("ICE failed — direct P2P blocked by NAT/firewall.", true);
+    }
+  });
+}
+
 function startMediaCallToViewer() {
   const prevCall = currentCall;
   currentCall = null;
@@ -341,6 +359,7 @@ function startMediaCallToViewer() {
 
   const call = peer.call(verifiedCallerId, combinedStream);
   currentCall = call;
+  watchIceConnection(call.peerConnection, () => call === currentCall);
 
   call.on("stream", (viewerStream) => {
     if (call !== currentCall) return;
@@ -378,6 +397,7 @@ function attachVerifiedViewerHandlers(conn, name) {
   connectedClient = { id: conn.peer, name: sanitizeClientName(name) };
   dataConn = conn;
   setStatus(`${connectedClient.name} approved! Starting media stream...`);
+  watchIceConnection(conn.peerConnection, () => conn === dataConn);
 
   conn.on("data", (msg) => {
     if (conn !== dataConn) return;
@@ -406,7 +426,7 @@ function createPeerSession() {
   try { oldPeer?.destroy(); } catch {}
 
   return new Promise((resolve, reject) => {
-    const p = new Peer();
+    const p = new Peer({ config: { iceServers: ICE_SERVERS } });
     peer = p;
     let opened = false;
 
